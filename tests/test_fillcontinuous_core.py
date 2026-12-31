@@ -4751,3 +4751,39 @@ def test_a_misspelt_group_by_field_over_events_is_still_offered_splunks_field():
     with pytest.raises(FillContinuousError) as refused:
         fill([_event(0, source="s")], ["sourc"], span=HOUR)
     assert "sourc (did you mean source?)" in str(refused.value)
+
+
+@pytest.mark.parametrize("sid,real_time", [
+    ("rt_1798683454.18", True),
+    ("rt_scheduler__admin__a", True),
+    ("rt_md_1798683454.2", True),
+    ("rt_", True),
+    ("1798683454.19", False),
+    ("scheduler__admin__rt_1", False),
+    ("subsearch_rt_1798683454.2", False),
+    ("RT_1.2", False),
+    ("rt", False),
+    (" rt_1", False),
+    ("", False),
+    (None, False),
+    (0, False),
+    (b"rt_1", False),
+    (["rt_1"], False),
+    ("rt_\ud800", True),
+    ("x" * 100000, False),
+])
+def test_a_real_time_search_is_told_by_the_start_of_its_id(sid, real_time):
+    from fillcontinuous_core import is_realtime_sid
+
+    assert is_realtime_sid(sid) is real_time
+
+
+def test_the_real_time_notes_say_which_end_fell_back_and_why():
+    from fillcontinuous_core import realtime_note
+
+    start, end = realtime_note("start"), realtime_note("end")
+    assert start == ("fillcontinuous start=earliest: a real-time search gives the command no "
+                     "earliest time, so filling starts at the first bucket with data.")
+    assert end == ("fillcontinuous end=latest: a real-time search gives the command no "
+                   "latest time, so filling ends at the last bucket with data.")
+    assert max(len(start.encode("utf-8")), len(end.encode("utf-8"))) < 256

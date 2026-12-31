@@ -74,6 +74,7 @@ __all__ = [
     "off_grid_message",
     "infer_span",
     "is_bare_file_name",
+    "is_realtime_sid",
     "parse_field_list",
     "parse_field_name",
     "parse_limit",
@@ -82,6 +83,7 @@ __all__ = [
     "parse_span",
     "parse_splunk_tz",
     "quoted_equals_args",
+    "realtime_note",
     "check_group_fields_present",
     "refused_options_message",
     "shown",
@@ -662,6 +664,30 @@ def all_time_note(name):
     )
 
 
+def is_realtime_sid(sid):
+    """True when the search's id is a real-time search's.
+
+    splunkd starts such an id with ``rt_`` and refuses a real-time job given any
+    other (10.6.1). The info file that would also tell is not complete during
+    getinfo, where the command asks. An ordinary search gets such an id
+    only when whoever created it chose it.
+    """
+    return isinstance(sid, str) and sid.startswith("rt_")
+
+
+def realtime_note(name):
+    """all_time_note's twin for a real-time search, which has a window but gives none."""
+    if name == "start":
+        return (
+            "fillcontinuous start=earliest: a real-time search gives the command no "
+            "earliest time, so filling starts at the first bucket with data."
+        )
+    return (
+        "fillcontinuous end=latest: a real-time search gives the command no "
+        "latest time, so filling ends at the last bucket with data."
+    )
+
+
 def one_bucket_note(all_time=False):
     """The message for a span left out over rows that all share one time."""
     return (
@@ -676,9 +702,10 @@ def search_bound(name, value):
     """The search's earliest or latest as float epoch seconds, or None.
 
     ``value`` is the text of the search's info.csv column (``_search_et`` /
-    ``_search_lt``), or None when the column is left out. None means the search has no such bound:
-    All time leaves ``_search_et`` out (or writes 0) and ``_search_lt`` out (or
-    writes +Infinity). Anything that is not a finite epoch is refused with the
+    ``_search_lt``), or None when the column is left out. None means the
+    search gives no such bound: All time leaves ``_search_et`` out (or writes 0)
+    and ``_search_lt`` out (or writes +Infinity), and a real-time search leaves
+    out both. Anything that is not a finite epoch is refused with the
     field's name, because a person cannot fix the file but can give epoch
     seconds instead. The value reaches the message only through ``shown``.
     """

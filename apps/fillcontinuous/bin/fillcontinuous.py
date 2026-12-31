@@ -57,6 +57,7 @@ from fillcontinuous_core import (  # noqa: E402
     field_names,
     fill,
     is_bare_file_name,
+    is_realtime_sid,
     is_search_bound,
     mark_empty_values,
     no_group_field_message,
@@ -69,6 +70,7 @@ from fillcontinuous_core import (  # noqa: E402
     parse_span,
     parse_splunk_tz,
     quoted_equals_args,
+    realtime_note,
     refused_options_message,
     restore_empty_values,
     search_bound,
@@ -143,8 +145,9 @@ class FillContinuousCommand(EventingCommand):
         search's own earliest time (the time picker, or an earliest= in the
         search). Extends the grid backwards, for leading buckets that contain no
         events at all. The bucket that holds start is included, even when start
-        is not on a bucket boundary. An All time search has no earliest, so
-        start=earliest then begins at the first bucket with data. Other
+        is not on a bucket boundary. An All time search has no earliest, and a
+        real-time search gives the command none, so start=earliest then begins
+        at the first bucket with data. Other
         relative times such as -24h@h are not accepted.""",
         require=False,
     )
@@ -154,8 +157,9 @@ class FillContinuousCommand(EventingCommand):
         **Description:** Finite epoch seconds, or the word latest for the
         search's own latest time. Extends the grid forwards. Exclusive, like
         the search's latest time: a bucket that starts at end is not added. Must
-        be later than start. A search with no latest time has none to give, so
-        end=latest then ends at the last bucket with data. Other relative times
+        be later than start. A search with no latest time has none to give, nor
+        does a real-time search, so end=latest then ends at the last bucket with
+        data. Other relative times
         such as -24h@h are not accepted.""",
         require=False,
     )
@@ -212,8 +216,10 @@ class FillContinuousCommand(EventingCommand):
         self._start = None
         self._end = None
         # The bounds that asked for the search's own time and found none (All
-        # time): the data's range stands in, and the person is told.
-        self._all_time = []
+        # time, or a real-time search): the data's range stands in, and the
+        # person is told.
+        self._unbounded = []
+        self._realtime = False
         self._search_bounds = []
         self._max_buckets = DEFAULT_MAX_BUCKETS
         self._max_rows = DEFAULT_MAX_ROWS
@@ -377,7 +383,6 @@ class FillContinuousCommand(EventingCommand):
             # start=earliest / end=latest are resolved on the last chunk, not
             # here: during getinfo the search's info.csv does not yet hold its
             # window (_search_et / _search_lt), and splunklib keeps what it read.
-            self._all_time = []
             self._search_bounds = [
                 name for name, text in (("start", self.start), ("end", self.end))
                 if is_search_bound(name, text)
@@ -403,6 +408,11 @@ class FillContinuousCommand(EventingCommand):
         # live tests, which check that the other fields still arrive.
         self.configuration.required_fields = ["_time"] + self._group_fields
 
+        # Only for the notes on start=earliest and end=latest. Read here, from
+        # getinfo, as each execute chunk writes over this metadata.
+        searchinfo = getattr(self._metadata, "searchinfo", None)
+        self._realtime = is_realtime_sid(getattr(searchinfo, "sid", None))
+
     def _resolve_window(self):
         """The window to fill, as ``(start, end)`` epoch seconds or None.
 
@@ -412,17 +422,19 @@ class FillContinuousCommand(EventingCommand):
         getinfo, so a read in prepare() sees an All time search whatever the
         picker says. The file is read again here, not through splunklib's
         ``search_results_info``, which keeps its getinfo-time copy. A bound the
-        file leaves out is All time, and falls back on the data's own range.
+        file leaves out falls back on the data's own range: an All time search
+        has none to give, and a real-time search's file holds neither (seen on
+        10.6.1 over windows that move).
         """
         start, end = self._start, self._end
-        self._all_time = []
+        self._unbounded = []
         if not self._search_bounds:
             return start, end
         raw = self._read_search_window(self._search_bounds[0])
         for name in self._search_bounds:
             bound = search_bound(name, raw[name])
             if bound is None:
-                self._all_time.append(name)
+                self._unbounded.append(name)
             if name == "start":
                 start = bound
             else:
@@ -490,8 +502,9 @@ class FillContinuousCommand(EventingCommand):
         # Placeholders are {}, not %s: splunklib renders these with str.format.
         # Said even when nothing was filled: the person asked for the search's
         # window and should know it was not available.
-        for name in self._all_time:
-            self.write_info("{}", all_time_note(name))
+        note = realtime_note if self._realtime else all_time_note
+        for name in self._unbounded:
+            self.write_info("{}", note(name))
 
         if result.skipped_count:
             self.write_warning(
@@ -509,7 +522,7 @@ class FillContinuousCommand(EventingCommand):
                 self._parsed_span is None))
 
         if result.bucket_count and result.span is None:
-            self.write_info("{}", one_bucket_note(bool(self._all_time)))
+            self.write_info("{}", one_bucket_note(bool(self._unbounded)))
         elif result.bucket_count:
             self.write_info(
                 "fillcontinuous added {} row(s) across {} bucket(s) and {} series.",

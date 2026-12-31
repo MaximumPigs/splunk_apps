@@ -429,9 +429,15 @@ def test_the_readme_quotes_the_message_for_a_single_quoted_name_with_an_equals_s
     (_CALENDAR_DOCS[1], "\n### Things worth knowing\n"),
 ], ids=["readme", "listing"])
 def test_the_published_texts_say_a_running_search_shows_no_added_rows(path, heading):
-    """Item 483: Splunk Web's preview does not run the command, so gaps seen there are no fault."""
+    """Item 483: Splunk Web's preview does not run the command, so gaps seen there are no fault.
+
+    Item 486: a real-time search has only its preview until it is stopped.
+    """
     section = " ".join(read(*path).split(heading, 1)[1].split("\n## ", 1)[0].split())
     for said in ("Rows are added when the search finishes, not in previews",
                  "without the added rows and without the `marker` column",
-                 "A real-time search does not finish"):
+                 "A real-time search shows no added rows while it runs",
+                 "on the search page or in a dashboard panel",
+                 "Once you stop the search, the added rows and the `marker` column are there",
+                 "use an ordinary time range, such as the last 5 minutes, and give the panel a refresh interval"):
         assert said in section, (path, said)

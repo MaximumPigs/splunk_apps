@@ -1140,14 +1140,14 @@ def test_a_bare_field_name_is_not_an_option(command):
 # The real script, through the SDK's protocol: the unit tests above stand in for
 # splunkd, this one is the process splunkd would start. It is what showed that
 # the crash came out of the SDK's own loop, before prepare() could run.
-def _run_getinfo(tmp_path, *arguments, raw_args=None, env=None):
+def _run_getinfo(tmp_path, *arguments, raw_args=None, env=None, sid="1"):
     return _run_metadata(tmp_path, {
         # Observed live: splunkd's args hold only what was typed after the
         # command name, with double quotes already removed.
         "args": list(arguments),
         "raw_args": list(arguments if raw_args is None else raw_args),
         "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
-        "search": "x", "sid": "1", "username": "u", "app": "a",
+        "search": "x", "sid": sid, "username": "u", "app": "a",
         "maxresultrows": 50000, "splunk_version": "9.3.0"}, env=env)
 
 
@@ -1440,7 +1440,7 @@ def test_the_wire_quotes_edge_spaces_and_empty_strings_and_nothing_for_absent(co
     ]
 
 
-def _run_search(tmp_path, bodies, *arguments, raw_args=None):
+def _run_search(tmp_path, bodies, *arguments, raw_args=None, sid="1"):
     """The real script, one getinfo then one execute chunk per body.
 
     Returns the body of every reply chunk that has one.
@@ -1461,7 +1461,7 @@ def _run_search(tmp_path, bodies, *arguments, raw_args=None):
         "args": list(arguments),
         "raw_args": list(arguments if raw_args is None else raw_args),
         "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
-        "search": "x", "sid": "1", "username": "u", "app": "a",
+        "search": "x", "sid": sid, "username": "u", "app": "a",
         "maxresultrows": 50000, "splunk_version": "9.3.0"}})
     for number, body in enumerate(bodies, 1):
         sent += chunk({"action": "execute", "finished": number == len(bodies)}, body)
@@ -1840,3 +1840,78 @@ def test_names_with_equals_from_the_parser_reach_the_group_by_list(command, monk
 def test_prepare_tells_by_with_an_options_name_to_rename(command):
     command.by = "end=x"
     assert "it reads as the end= option" in _prepare_message(command)
+
+
+# ---------------------------------------------------------------------------
+# Real-time searches (#486)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sid", ["rt_1798683454.18", "1798683454.19"])
+def test_the_reply_to_getinfo_holds_nothing_splunkd_does_not_know(tmp_path, sid):
+    """run_in_preview sent here was logged by splunkd 10.6.1 as an unsupported metadata field."""
+    import json
+
+    run, messages = _run_getinfo(tmp_path, "span=1h", "by", "host", sid=sid)
+    assert not messages, messages
+    reply = run.stdout.decode("utf-8")
+    assert json.loads(reply[reply.index("{"):]) == {"type": "events", "required_fields": ["_time", "host"]}
+
+
+def _rt_window(command, tmp_path, sid, search_et=None, search_lt=None):
+    """start=earliest end=latest in a search of this id, over one hour of rows two hours apart."""
+    command.fieldnames = ["host"]
+    command.span, command.start, command.end = "1h", "earliest", "latest"
+    _with_info_csv(command, tmp_path, "", search_et=search_et, search_lt=search_lt)
+    command._metadata.searchinfo.sid = sid
+    # Once only: the parsed bounds replace the typed text.
+    command.prepare()
+    return _epochs(command, [T0, T0 + 7200])
+
+
+def _infos(command):
+    return [text for level, text in command.messages if level == "INFO"]
+
+
+def test_a_real_time_search_is_told_it_gives_no_earliest_or_latest_time(command, tmp_path):
+    """It said "(All time)" of a search over the last five minutes."""
+    times = _rt_window(command, tmp_path, "rt_1.2")
+    assert times == [T0, T0 + 3600, T0 + 7200]
+    notes = _infos(command)
+    assert not [text for text in notes if "All time" in text], notes
+    assert ("fillcontinuous start=earliest: a real-time search gives the command no earliest "
+            "time, so filling starts at the first bucket with data.") in notes
+    assert ("fillcontinuous end=latest: a real-time search gives the command no latest "
+            "time, so filling ends at the last bucket with data.") in notes
+    assert all(len(text.encode("utf-8")) < 256 for text in notes), notes
+
+
+def test_an_ordinary_all_time_search_still_says_all_time(command, tmp_path):
+    _rt_window(command, tmp_path, "1.2")
+    notes = _infos(command)
+    assert len([text for text in notes if "(All time)" in text]) == 2, notes
+    assert not [text for text in notes if "real-time" in text], notes
+
+
+def test_an_id_its_creator_began_with_rt_keeps_the_window_its_info_file_holds(command, tmp_path):
+    """splunkd takes a chosen id such as rt_x for an ordinary search, which does have a window."""
+    times = _rt_window(command, tmp_path, "rt_x", search_et=str(T0 - 3600), search_lt=str(T0 + 14400))
+    assert times == [T0 + h * 3600 for h in range(-1, 4)]
+    assert not [text for text in _infos(command) if "earliest" in text or "latest" in text]
+
+
+def test_a_real_time_search_with_an_unreadable_info_file_stops_with_the_fix(command, tmp_path):
+    """A file that cannot be read is not a search with no window."""
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    _with_info_csv(command, tmp_path, None)
+    command._metadata.searchinfo.sid = "rt_1.2"
+    assert "info file could not be read" in _final_message(command)
+
+
+def test_a_real_time_search_keeps_the_session_token_out_of_its_replies(tmp_path):
+    with open(str(tmp_path / "info.csv"), "w", newline="", encoding="utf-8") as handle:
+        handle.write("_sid,_auth_token\r\nrt_1.2,SECRET-SESSION-TOKEN\r\n")
+    replies = _run_search(tmp_path, ['"_time",__mv__time,h,__mv_h\n%d,,a,\n%d,,a,\n' % (T0, T0 + 7200)],
+                          "span=1h", "start=earliest", "end=latest", "by", "h", sid="rt_1.2")
+    assert replies and str(T0 + 3600) in replies[-1], replies
+    assert "SECRET-SESSION-TOKEN" not in "".join(replies)

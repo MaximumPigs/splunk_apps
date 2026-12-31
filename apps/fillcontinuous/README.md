@@ -93,8 +93,8 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. Over events, Splunk's own event fields are left empty instead (see Behaviour worth knowing). |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
-| `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
-| `end` | none | Finite epoch seconds, or the word `latest` for the search's own latest time. Extends the grid forwards, with `d` and `w` buckets on local midnight, `24h` buckets on `bin`'s fixed grid and calendar buckets on the 1st. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
+| `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (none in a real-time search, see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
+| `end` | none | Finite epoch seconds, or the word `latest` for the search's own latest time (none in a real-time search). Extends the grid forwards, with `d` and `w` buckets on local midnight, `24h` buckets on `bin`'s fixed grid and calendar buckets on the 1st. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
 | `maxbuckets` | `100000` | Ceiling on grid size, guarding against a mistaken span. A whole number from 1 to 100000: it can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets × series. A whole number from 1 to 1000000: it can be lowered, not raised. |
 
@@ -394,10 +394,10 @@ with a numeric `_time`, and this info message:
 Neither `maxbuckets` nor `maxrows` refuses them, as nothing is added. Earlier
 versions stopped with an error when the rows were all at one time. `start=` or
 `end=` asks for buckets beyond the data, so the span is still needed there, and
-without it the search stops with
-`Cannot infer a span from a single time bucket`. On an All time search
-`start=earliest` and `end=latest` have no time to read and count as not given:
-the rows come back, and the message ends `start= or end= in epoch seconds.`
+without it the search stops with `Cannot infer a span from a single time
+bucket`. On an All time or real-time search `start=earliest` and `end=latest`
+have no time to read and count as not given: the rows come back, and the
+message ends `start= or end= in epoch seconds.`
 
 ## Examples
 
@@ -420,13 +420,18 @@ index=web earliest=-24h@h latest=@h
 | fillcontinuous span=1h start=earliest end=latest by host, sourcetype
 ```
 
-`start=earliest` and `end=latest` take the window the search ran over: the time
-picker's range, or an `earliest=` and `latest=` written in the search itself, as
-here. Every series gets the same buckets that `timechart span=1h` shows for that
-window: `end` is exclusive, like `latest`, and the bucket that holds an unaligned
-`start` is included. Either keyword can be mixed with epoch seconds
-(`start=earliest end=1767312000`), and the words are not case sensitive.
-`start=latest` and `end=earliest` are refused.
+Except in a real-time search (below), `start=earliest` and `end=latest` take
+the window the search ran over: the time picker's range, or an `earliest=` and
+`latest=` written in the search itself, as here. Every series gets the same
+buckets that `timechart span=1h` shows for that window: `end` is exclusive,
+like `latest`, and the bucket that holds an unaligned `start` is included.
+Either keyword can be mixed with epoch seconds (`start=earliest
+end=1767312000`), and the words are not case sensitive. `start=latest` and
+`end=earliest` are refused.
+
+A real-time search gives the command no earliest or latest time, although it has
+a window: once it is stopped, `start=earliest` begins at the first bucket with
+data, `end=latest` ends at the last one, and an info message says so.
 
 A search over All time has no earliest or latest time, so there is nothing to fill
 out to: `start=earliest` then begins at the first bucket with data, and
@@ -478,13 +483,19 @@ them too.
 - **Rows are added when the search finishes, not in previews.** While a search
   is still running, the preview on Splunk Web's search page shows the results
   without the added rows and without the `marker` column. That is not a fault,
-  so let the search finish before you judge the result. A real-time search does
-  not finish, and its preview had no `marker` column either (seen over `stats`
-  results on Splunk Enterprise 10.6.1).
-- **`start=earliest` and `end=latest` on an All time search fill nothing outside
-  the data.** The bound that has no time to read falls back to the first or last
-  bucket with data, and an info message says so. Pick a time range, or give epoch
-  seconds, to fill the edges.
+  so let the search finish before you judge the result.
+- **A real-time search shows no added rows while it runs**, on the search page
+  or in a dashboard panel. It does not finish by itself, and Splunk leaves this
+  command out of its previews (seen on Splunk Enterprise 10.6.1, also with
+  `run_in_preview = true` in `commands.conf`). Once you stop the search, the
+  added rows and the `marker` column are there. For a dashboard panel that shows
+  them, use an ordinary time range, such as the last 5 minutes, and give the
+  panel a refresh interval.
+- **`start=earliest` and `end=latest` on an All time or real-time search fill
+  nothing outside the data.** The bound that has no time to read falls back to
+  the first or last bucket with data, and an info message says so. Pick a time
+  range that is neither real-time nor All time, or give epoch seconds, to fill
+  the edges.
 - **`end` must be later than `start`.** From 1.1.13 an `end` that equals or
   precedes `start` stops the search with an error, because the range covers no
   time. Earlier versions accepted it and added rows for a range nobody asked for;
