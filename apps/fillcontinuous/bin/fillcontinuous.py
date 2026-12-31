@@ -72,6 +72,7 @@ from fillcontinuous_core import (  # noqa: E402
     refused_options_message,
     restore_empty_values,
     search_bound,
+    single_quoted_equals_args,
     split_field_token,
 )
 
@@ -217,13 +218,14 @@ class FillContinuousCommand(EventingCommand):
         self._max_buckets = DEFAULT_MAX_BUCKETS
         self._max_rows = DEFAULT_MAX_ROWS
         # Options splunklib would have refused, as (kind, name, value): see
-        # _protocol_v2_option_parser.
+        # _protocol_v2_option_parser and refused_options_message for the kinds.
         self._refused_options = []
         # A quoted name may hold "=", which the SDK takes for name=value. Which
         # arguments were quoted so is worked out on first need, once; those the
         # parser then hands back as field names are kept for prepare().
         self._quoted_equals = None
         self._equals_fields = set()
+        self._single_quoted = None
 
     def _protocol_v2_option_parser(self, arg):
         """Keep a wrong option away from splunklib's own refusal.
@@ -239,7 +241,9 @@ class FillContinuousCommand(EventingCommand):
         A name the command has no option for, whose first "=" was typed inside
         double quotes, is a field name ("a=b"), not a wrong option. An option's
         own name stays that option however it is quoted, so no quoting gets a
-        value past the refusals below.
+        value past the refusals below. Single quotes do not make a field name:
+        such a text is refused too, noted as "single" so that the message says
+        to use double quotes.
         """
         result = super(FillContinuousCommand, self)._protocol_v2_option_parser(arg)
         if len(result) == 1:
@@ -250,7 +254,8 @@ class FillContinuousCommand(EventingCommand):
             if arg in self._quoted_equals_args():
                 self._equals_fields.add(arg)
                 return [arg]
-            self._refused_options.append(("unknown", name, value))
+            kind = "single" if arg in self._single_quoted_args() else "unknown"
+            self._refused_options.append((kind, name, value))
             return [arg]
         if str(name) == "logging_configuration" and not is_bare_file_name(value):
             # splunklib takes any path here, absolute or with .., and hands the
@@ -290,6 +295,13 @@ class FillContinuousCommand(EventingCommand):
             self._quoted_equals = quoted_equals_args(
                 getattr(searchinfo, "args", None), getattr(searchinfo, "raw_args", None))
         return self._quoted_equals
+
+    def _single_quoted_args(self):
+        """The arguments that belong to a single-quoted name with "=", worked out once."""
+        if self._single_quoted is None:
+            searchinfo = getattr(self._metadata, "searchinfo", None)
+            self._single_quoted = single_quoted_equals_args(getattr(searchinfo, "args", None))
+        return self._single_quoted
 
     def _read_csv_records(self, ifile):
         """The SDK's records, with empty strings told apart from absent fields.

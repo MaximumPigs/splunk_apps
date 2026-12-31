@@ -411,6 +411,19 @@ def test_a_quoted_name_that_starts_like_an_option_is_that_option_as_the_readme_s
         assert (arg in command._equals_fields) == (name == "nosuchoption"), name
 
 
+def test_the_readme_quotes_the_message_for_a_single_quoted_name_with_an_equals_sign():
+    """Item 484: the message in the README is the one the command writes."""
+    from fillcontinuous_core import refused_options_message, single_quoted_equals_args
+
+    command = fillcontinuous.FillContinuousCommand()
+    command.options.reset()
+    valid, also = command._option_names()
+    assert single_quoted_equals_args(["by", "'a=b'"]) == {"'a=b'"}
+    message = refused_options_message([("single", "'a", "b'")], valid, also)
+    text = _flat(("apps", "fillcontinuous", "README.md"))
+    assert "`by 'a=b'` stops with `%s`" % message in text
+
+
 @pytest.mark.parametrize("path,heading", [
     (_CALENDAR_DOCS[0], "\n## Behaviour worth knowing\n"),
     (_CALENDAR_DOCS[1], "\n### Things worth knowing\n"),

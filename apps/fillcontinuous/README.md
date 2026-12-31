@@ -142,19 +142,19 @@ the earlier wording.
 The `by` keyword is optional — `fillcontinuous span=1h host, sourcetype` is
 equivalent — and field lists may be separated by commas or spaces. In `by=`, a
 field name may use letters, digits, `_`, `.` and `-`; list any other name (one
-with a space, say) after the options instead, quoted:
+with a space, say) after the options instead, in double quotes:
 `fillcontinuous span=1h by "Cost Center"`. A quoted name is one field even when
 it holds a comma, and it may sit in a list with others:
 `fillcontinuous span=1h by "Region, Zone", host`.
 
-From 1.1.41 a quoted name may hold an equals sign too: `by "a=b"` groups by the
-field `a=b`, where earlier versions stopped with `Unrecognized option`. The
-quotes must take in the first equals sign, and when `by` is written the name goes
+From 1.1.41 a name in double quotes may hold an equals sign too: `by "a=b"`
+groups by the field `a=b`, where earlier versions stopped with
+`Unrecognized option`. The quotes must take in the first equals sign, and when `by` is written the name goes
 after it: `a="b"`, or `"a=b"` before `by`, is read as an option. One exception: a
 name whose part before its first `=` is one of the command's options (`end=x`,
 say), those every Splunk Python SDK command takes included (`record=x`,
-`logging_level=x`), is read as that option, quoted or not. Rename such a field
-around the command:
+`logging_level=x`), is read as that option, in double quotes or in none.
+Rename such a field around the command:
 
 ```spl
 | rename "end=x" as endx | fillcontinuous span=1h by endx | rename endx as "end=x"
@@ -171,7 +171,9 @@ maxbucket=10 (did you mean maxbuckets?). fillcontinuous takes these options:
 span, fillvalue, marker, start, end, maxbuckets, maxrows, by.` Every unknown
 option is named in the one message, as many as fit with the list (splunkd shows
 255 bytes of it; the rest are counted), and a brace in an option's name or
-value is shown as typed.
+value is shown as typed. From 1.1.43 advice on quoting can take the place of
+the list, when what is refused is a single-quoted name that holds `=` (see
+Behaviour worth knowing).
 
 The options every Splunk Python SDK command takes are checked too, and say what
 they take: `show_configuration=` takes true or false, and `logging_level=` a
@@ -552,14 +554,26 @@ them too.
   `by "Region, Zone"` groups by the single field `Region, Zone`; 1.1.17 split it
   at the comma and refused both halves, and earlier versions merged every series
   and filled the real field with 0. A comma outside the quotes still separates
-  names, so `by "Cost Center", host` is two fields. A quoted name that holds an
-  equals sign is one field too, with one exception (see Syntax). Only double
+  names, so `by "Cost Center", host` is two fields. A name in double quotes that
+  holds an equals sign is one field too, with one exception (see Syntax). Only double
   quotes group a name: single quotes are part of it. Splunk keeps them on the
   arguments, so `by 'Cost Center'` is read as the two names `'Cost` and
   `Center'`, which no row has. From 1.1.19 that refusal says so, with the name to
   type instead
   (`Single quotes do not group a name. Use double quotes: by "Cost Center".`),
-  in place of the spelling advice.
+  in place of the spelling advice. A single-quoted name that holds an equals
+  sign is read as an option and refused, and from 1.1.43 the message says how to
+  type it: `by 'a=b'` stops with `Unrecognized option: 'a=b'. Single quotes do
+  not group a name. Use double quotes: by "a=b".` When the part before the
+  first `=` is an option's name (`by 'end=x'`), the advice is to rename the
+  field around the command (see Syntax). Otherwise, with a space or a comma in
+  the name too, Splunk hands the command pieces of it, and the example is the
+  general `by "Cost Center"`; a later piece that begins with an option's name
+  and `=` (`'x end=y'`) is read as that option instead. With several such names,
+  the advice is about the first. The list of options is still shown when the
+  name stands before `by`, when another unknown option is refused with it, or
+  for a `=` in a later word, with no quote of its own, after a single quote that is
+  never closed.
 - **A group-by field that no row has is refused.** From 1.1.17 `by hots` (or
   `by Host`) over results whose field is `host` stops the search with an error
   that names the field and, when one is close, the real one
