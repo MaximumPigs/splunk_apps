@@ -292,6 +292,19 @@ def test_the_readme_quotes_the_monthly_ending_of_the_off_grid_warning():
     assert "`%s`" % ending in _flat(_CALENDAR_DOCS[0]), ending
 
 
+@pytest.mark.parametrize("path", _CALENDAR_DOCS[:2])
+def test_the_docs_name_the_where_clause_that_leaves_a_search_with_no_latest_time(path):
+    from fillcontinuous_core import all_time_note
+    text = _flat(path)
+    assert "`%s`" % all_time_note("end") in text
+    assert "where clause" in text and "tstats" in text and "19 January 2038" in text
+
+
+def test_the_search_assistant_names_the_where_clause_case():
+    text = _flat(_CALENDAR_DOCS[2])
+    assert "tstats or mstats where clause with only earliest= gives no latest time" in text
+
+
 def test_the_readme_quotes_the_one_bucket_message_as_the_command_writes_it():
     from fillcontinuous_core import one_bucket_note
     assert "`%s`" % one_bucket_note() in _flat(_CALENDAR_DOCS[0])

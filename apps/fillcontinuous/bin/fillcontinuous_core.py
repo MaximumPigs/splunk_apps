@@ -643,6 +643,12 @@ _SEARCH_BOUND_FIELDS = {"start": "_search_et", "end": "_search_lt"}
 # sees it, so a huge value is never parsed.
 _MAX_BOUND_CHARS = 64
 
+# What splunkd reports as the latest time of a tstats, mstats or mcatalog search
+# whose where clause has earliest= and no latest= (seen on 10.6.1), also when the
+# time picker has a latest time. The largest 32-bit number, not a date to fill
+# to. A search really set to that second reads the same and cannot be told apart.
+_NO_LATEST_TIME = 2147483647
+
 
 def is_search_bound(name, text):
     """True when ``text`` is the keyword that ``name=`` resolves from the search."""
@@ -653,15 +659,22 @@ def is_search_bound(name, text):
 
 
 def all_time_note(name):
-    """The message for a bound that fell back to the data's own range."""
+    """The message for a bound that fell back to the data's own range.
+
+    It names no cause: All time and a where clause with only one of the two times
+    end here alike. The advice is last, where splunkd's cut would take it from.
+    """
     if name == "start":
         return (
-            "fillcontinuous start=earliest: the search has no earliest time "
-            "(All time), so filling starts at the first bucket with data."
+            "fillcontinuous start=earliest: the search has no earliest time, so "
+            "filling starts at the first bucket with data. To fill further back, "
+            "give the search an earliest time (for tstats or mstats, earliest= in "
+            "the where clause)."
         )
     return (
-        "fillcontinuous end=latest: the search has no latest time "
-        "(All time), so filling ends at the last bucket with data."
+        "fillcontinuous end=latest: the search has no latest time, so filling "
+        "ends at the last bucket with data. To fill further on, give the search "
+        "a latest time (for tstats or mstats, latest= in the where clause)."
     )
 
 
@@ -751,8 +764,9 @@ def search_bound(name, value):
     ``value`` is the text of the search's info.csv column (``_search_et`` /
     ``_search_lt``), or None when the column is left out. None means the
     search gives no such bound: All time leaves ``_search_et`` out (or writes 0)
-    and ``_search_lt`` out (or writes +Infinity), and a real-time search leaves
-    out both. Anything that is not a finite epoch is refused with the
+    and ``_search_lt`` out (or writes +Infinity), a real-time search leaves out
+    both, and a where clause with ``earliest=`` and no ``latest=`` writes
+    ``_NO_LATEST_TIME`` as ``_search_lt``. Anything that is not a finite epoch is refused with the
     field's name, because a person cannot fix the file but can give epoch
     seconds instead. The value reaches the message only through ``shown``.
     """
@@ -795,8 +809,8 @@ def search_bound(name, value):
         if math.isinf(number):
             raise refuse("=" + shown(value))
         return number
-    if number == math.inf:
-        return None               # All time: latest +Infinity
+    if number in (math.inf, _NO_LATEST_TIME):
+        return None               # no latest time: All time, or a where clause
     if number == -math.inf:
         raise refuse("=" + shown(value))
     return number

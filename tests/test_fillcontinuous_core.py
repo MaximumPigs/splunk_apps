@@ -2380,6 +2380,13 @@ def test_is_search_bound_refuses_everything_else(name, text):
     ("start", None, None), ("start", "", None), ("end", None, None), ("end", "", None),
     ("start", 0, None), ("start", "0.000", None), ("start", -1, None),
     ("end", "+Infinity", None), ("end", float("inf"), None), ("end", "inf", None),
+    # What splunkd reports as the latest time of a tstats or mstats search whose
+    # where clause has earliest= and no latest=.
+    ("end", "2147483647.000000000", None), ("end", "2147483647.000", None),
+    ("end", "2147483647", None), ("end", 2147483647, None),
+    # Only that number, and only as the latest time.
+    ("end", "2147483646.000", 2147483646.0), ("end", "2147483648.000", 2147483648.0),
+    ("start", "2147483647.000", 2147483647.0),
 ])
 def test_search_bound_reads_what_the_info_file_holds(name, value, expected):
     assert search_bound(name, value) == expected
@@ -2425,12 +2432,21 @@ def test_the_core_never_treats_the_keyword_as_a_number(name, keyword):
 
 
 def test_all_time_notes_say_which_end_fell_back_and_why():
+    # Not "All time": a where clause with only earliest= or latest= gets them too.
     assert all_time_note("start") == (
-        "fillcontinuous start=earliest: the search has no earliest time "
-        "(All time), so filling starts at the first bucket with data.")
+        "fillcontinuous start=earliest: the search has no earliest time, so filling "
+        "starts at the first bucket with data. To fill further back, give the search "
+        "an earliest time (for tstats or mstats, earliest= in the where clause).")
     assert all_time_note("end") == (
-        "fillcontinuous end=latest: the search has no latest time "
-        "(All time), so filling ends at the last bucket with data.")
+        "fillcontinuous end=latest: the search has no latest time, so filling ends "
+        "at the last bucket with data. To fill further on, give the search a latest "
+        "time (for tstats or mstats, latest= in the where clause).")
+    for name in ("start", "end"):
+        assert len(all_time_note(name).encode("utf-8")) < 256
+
+
+def test_an_end_typed_as_the_no_latest_time_number_is_still_that_date():
+    assert parse_range_bound("end", "2147483647") == 2147483647.0
 
 
 # ---------------------------------------------------------------------------

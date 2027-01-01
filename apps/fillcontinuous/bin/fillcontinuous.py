@@ -148,8 +148,9 @@ class FillContinuousCommand(EventingCommand):
         search's own earliest time (the time picker, or an earliest= in the
         search). Extends the grid backwards, for leading buckets that contain no
         events at all. The bucket that holds start is included, even when start
-        is not on a bucket boundary. An All time search has no earliest, and a
-        real-time search gives the command none, so start=earliest then begins
+        is not on a bucket boundary. An All time search has no earliest, nor
+        does a tstats or mstats search whose where clause has only latest=, and
+        a real-time search gives the command none, so start=earliest then begins
         at the first bucket with data. Other
         relative times such as -24h@h are not accepted.""",
         require=False,
@@ -160,10 +161,10 @@ class FillContinuousCommand(EventingCommand):
         **Description:** Finite epoch seconds, or the word latest for the
         search's own latest time. Extends the grid forwards. Exclusive, like
         the search's latest time: a bucket that starts at end is not added. Must
-        be later than start. A search with no latest time has none to give, nor
+        be later than start. A search with no latest time, such as tstats or
+        mstats with only earliest= in the where clause, has none to give, nor
         does a real-time search, so end=latest then ends at the last bucket with
-        data. Other relative times
-        such as -24h@h are not accepted.""",
+        data. Other relative times such as -24h@h are not accepted.""",
         require=False,
     )
 
@@ -219,8 +220,8 @@ class FillContinuousCommand(EventingCommand):
         self._start = None
         self._end = None
         # The bounds that asked for the search's own time and found none (All
-        # time, or a real-time search): the data's range stands in, and the
-        # person is told.
+        # time, a where clause with one time only, or a real-time search): the
+        # data's range stands in, and the person is told.
         self._unbounded = []
         self._realtime = False
         self._search_bounds = []
@@ -432,9 +433,10 @@ class FillContinuousCommand(EventingCommand):
         getinfo, so a read in prepare() sees an All time search whatever the
         picker says. The file is read again here, not through splunklib's
         ``search_results_info``, which keeps its getinfo-time copy. A bound the
-        file leaves out falls back on the data's own range: an All time search
-        has none to give, and a real-time search's file holds neither (seen on
-        10.6.1 over windows that move).
+        file has no time for falls back on the data's own range: an All time
+        search has none to give, a tstats or mstats where clause with only one of
+        earliest= and latest= leaves the other without one, and a real-time
+        search's file holds neither (seen on 10.6.1 over windows that move).
         """
         start, end = self._start, self._end
         self._unbounded = []

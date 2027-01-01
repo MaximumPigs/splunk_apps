@@ -966,6 +966,38 @@ def test_a_zero_earliest_and_infinite_latest_are_all_time(command, tmp_path):
     assert _window(command) == (None, None)
 
 
+# What info.csv holds for the latest time of `| tstats ... where earliest=-10m`.
+NO_LATEST = "2147483647.000000000"
+
+
+def test_a_latest_time_of_2147483647_ends_at_the_data_and_says_so(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest", "1767225600.000000000", NO_LATEST)
+    assert _epochs(command, [T0, T0 + 7200]) == [T0, T0 + 3600, T0 + 7200]
+    assert _infos(command)[0] == fillcontinuous.all_time_note("end")
+    assert len(_infos(command)) == 2
+    assert [m for m in command.messages if m[0] != "INFO"] == []
+
+
+def test_one_bucket_with_a_latest_time_of_2147483647_keeps_its_row(command, tmp_path):
+    # Only end=latest, so nothing else is in force: this stopped with an error.
+    _windowed(command, tmp_path, None, "latest", "1767225600.000000000", NO_LATEST, span=None)
+    command._finished = True
+    row = {"_time": str(T0), "host": "a", "count": "1"}
+    assert list(command.transform(iter([dict(row)]))) == [row]
+    assert command.messages == [
+        ("INFO", fillcontinuous.all_time_note("end")),
+        ("INFO", fillcontinuous.one_bucket_note(True)),
+    ]
+
+
+def test_an_end_typed_as_2147483647_still_fills_to_that_date(command, tmp_path):
+    _windowed(command, tmp_path, None, "2147483647", None, NO_LATEST, span="365d")
+    filled = _epochs(command, [T0])
+    assert filled[0] == T0
+    assert 2147483647 - 365 * 86400 <= filled[-1] < 2147483647
+    assert not [text for text in _infos(command) if "end=latest" in text]
+
+
 def test_a_window_that_ends_before_a_literal_start_is_refused(command, tmp_path):
     command.fieldnames = ["host"]
     command.start = str(T0 + 86400)
@@ -1101,8 +1133,9 @@ def test_the_window_is_read_as_the_file_is_on_the_last_chunk_not_at_getinfo(comm
     command.prepare()
     _with_info_csv(command, tmp_path, "", search_et=str(T0), search_lt=str(T0 + 7200))
     assert _epochs(command, [T0 + 3600]) == [T0, T0 + 3600]
-    assert not [text for level, text in command.messages
-                if level == "INFO" and "All time" in text]
+    notes = [text for level, text in command.messages if level == "INFO"]
+    assert fillcontinuous.all_time_note("start") not in notes, notes
+    assert fillcontinuous.all_time_note("end") not in notes, notes
 
 
 # ---------------------------------------------------------------------------
@@ -2078,7 +2111,8 @@ def test_a_real_time_search_is_told_it_gives_no_earliest_or_latest_time(command,
     times = _rt_window(command, tmp_path, "rt_1.2")
     assert times == [T0, T0 + 3600, T0 + 7200]
     notes = _infos(command)
-    assert not [text for text in notes if "All time" in text], notes
+    assert fillcontinuous.all_time_note("start") not in notes, notes
+    assert fillcontinuous.all_time_note("end") not in notes, notes
     assert ("fillcontinuous start=earliest: a real-time search gives the command no earliest "
             "time, so filling starts at the first bucket with data.") in notes
     assert ("fillcontinuous end=latest: a real-time search gives the command no latest "
@@ -2086,10 +2120,11 @@ def test_a_real_time_search_is_told_it_gives_no_earliest_or_latest_time(command,
     assert all(len(text.encode("utf-8")) < 256 for text in notes), notes
 
 
-def test_an_ordinary_all_time_search_still_says_all_time(command, tmp_path):
+def test_an_ordinary_all_time_search_is_told_it_has_no_earliest_or_latest_time(command, tmp_path):
     _rt_window(command, tmp_path, "1.2")
     notes = _infos(command)
-    assert len([text for text in notes if "(All time)" in text]) == 2, notes
+    assert notes[:2] == [fillcontinuous.all_time_note("start"),
+                         fillcontinuous.all_time_note("end")], notes
     assert not [text for text in notes if "real-time" in text], notes
 
 
