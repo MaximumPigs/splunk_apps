@@ -37,6 +37,8 @@ from fillcontinuous_core import (
     fill,
     mark_empty_values,
     restore_empty_values,
+    hide_nuls,
+    restore_nuls,
     infer_span,
     is_search_bound,
     off_grid_gaps,
@@ -3908,6 +3910,25 @@ def test_restore_empty_values_without_a_marked_record_reads_every_empty_cell_as_
     assert restore_empty_values({"h": "", "v": "a"}, None) == {"h": None, "v": "a"}
 
 
+def test_hide_nuls_leaves_text_without_one_as_it_is():
+    text = "h\r\na\ufffd\ue000\r\n"
+    assert hide_nuls(text) is text
+
+
+def test_hide_nuls_puts_one_character_in_the_place_of_each():
+    hidden = hide_nuls("\0a\0\0,\0")
+    assert "\0" not in hidden
+    assert hidden == "\ud800a\ud800\ud800,\ud800"
+
+
+def test_restore_nuls_puts_them_back_in_names_values_and_members_in_field_order():
+    record = {hide_nuls("z\0"): hide_nuls("a\0b\0"), "none": None, "empty": "",
+              "m": [hide_nuls("\0"), "c", ""]}
+    restored = restore_nuls(record)
+    assert list(restored.items()) == [
+        ("z\0", "a\0b\0"), ("none", None), ("empty", ""), ("m", ["\0", "c", ""])]
+
+
 def _read_back(text):
     """``text`` (header first) read the way the command reads a chunk."""
     def parse(body):
@@ -3915,16 +3936,17 @@ def _read_back(text):
         header = next(reader)
         return [dict(zip(header, row)) for row in reader]
 
-    marked = mark_empty_values(text)
-    records = parse(text)
+    hidden = hide_nuls(text)
+    marked = mark_empty_values(hidden)
+    records = parse(hidden)
     marks = [None] * len(records) if marked is None else parse(marked)
     assert len(records) == len(marks)
-    return [restore_empty_values(r, m) for r, m in zip(records, marks)]
+    return [restore_nuls(restore_empty_values(r, m)) for r, m in zip(records, marks)]
 
 
 def test_values_written_and_read_back_are_the_ones_that_went_in():
     generator = random.Random(415)
-    alphabet = ["a", "x", " ", "\t", ",", '"', "\n", "\r", "$", "\u00a0", "\ue000"]
+    alphabet = ["a", "x", " ", "\t", ",", '"', "\n", "\r", "$", "\u00a0", "\ue000", "\0"]
 
     def value():
         kind = generator.randrange(6)
@@ -3934,7 +3956,7 @@ def test_values_written_and_read_back_are_the_ones_that_went_in():
             return ""
         return "".join(generator.choice(alphabet) for _ in range(generator.randrange(1, 6)))
 
-    fields = ["f0", "f1", "f2", " g "]
+    fields = ["f0", "f1", "f2", " g ", "n\0"]
     for _ in range(300):
         rows = [{name: value() for name in fields} for _ in range(generator.randrange(1, 5))]
         lines = [csv_line(fields)] + [csv_line([row[name] for name in fields]) for row in rows]

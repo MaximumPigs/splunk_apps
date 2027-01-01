@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.45.
+Last reviewed against app version 1.1.46.
 
 
 ===============================================================================
@@ -393,6 +393,13 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   field stays absent. Earlier versions could trim the spaces, and returned an empty
   string as absent. Splunk itself turns a carriage return followed by a line feed,
   inside a value, into a line feed.
+- From 1.1.46 a NUL character (as in a decoded `%00`) is kept too. Before, where
+  Splunk runs the command on Python 3.9, one stopped the search with
+  `line contains NUL`. Splunk itself cuts a multivalue field at a NUL: the value
+  that holds it and the values after it are lost. To keep them all, use
+  `eval m=mvjoin(m, "|")` before the command and `eval m=split(m, "|")` after it,
+  with a separator character that is in none of the values. A field that was only an empty
+  string comes back absent from that `split`.
 - Group-by values that differ only by such spaces are separate series, and so are
   an empty string and an absent value. Before 1.1.31 the last two were one series,
   so a search with both can now return more rows. To make such values one series,
@@ -617,6 +624,9 @@ changed locally. Check `metadata/local.meta` on the search head.
 The app requires Python 3 and supports 3.9 and 3.13. On Splunk 10.2 and later
 the platform selects the highest available. Check
 `$SPLUNK_HOME/var/log/splunk/splunkd.log` for ChunkedExternProcessor errors.
+
+Before 1.1.46, a NUL character in the results could end the search with an error
+ending in `line contains NUL`. Update the app to 1.1.46 or later.
 
 **Getting more detail**
 
