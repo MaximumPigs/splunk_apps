@@ -115,12 +115,12 @@ class FillContinuousCommand(EventingCommand):
         **Description:** Bucket width: us, ms, cs, ds, s, m for minutes, h, d, w
         (24h is a fixed length, not the local day that 1d is, as in bin),
         or a calendar span Splunk's bin makes (1, 2, 3, 4, 6 or 12 with mon, 1, 2
-        or 4 with q, 1 to 70 with y). When omitted it is inferred from the gaps
-        between buckets: the smallest one where every other is a whole multiple
-        of it and it is over a second (within limits, see the README), else the
-        most common one. It is never a calendar span. When all rows are in one
-        time bucket and start= and end= are not in force, the rows come back
-        as they are, with a message.""",
+        or 4 with q, 1 to 70 with y). A unit alone is one of it (h is 1h). When
+        omitted it is inferred from the gaps between buckets: the smallest one
+        where every other is a whole multiple of it and it is over a second
+        (within limits, see the README), else the most common one. It is never a
+        calendar span. When all rows are in one time bucket and start= and end=
+        are not in force, the rows come back as they are, with a message.""",
         require=False,
     )
 

@@ -90,7 +90,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
+| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). From 1.1.50 a unit may stand alone and means one of it, as in `bin`: `h` is `1h`, `d` is `1d` and `mon` is `1mon`. When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. Over events, Splunk's own event fields are left empty instead (see Behaviour worth knowing). |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (some searches have none, such as a real-time one: see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
@@ -194,8 +194,9 @@ with `FillContinuousCommand-`, in
 
 From 1.1.33 `span` also takes the calendar spans `bin` makes: 1, 2, 3, 4, 6 or 12
 with `mon`, 1, 2 or 4 with `q`, or 1 to 70 with `y` (`month`, `quarter`, `year`
-and the other spellings `bin` takes work too). `bin` refuses others, such as
-`5mon`, `3q` or `1.5mon`, and so does the command:
+and the other spellings `bin` takes work too, and from 1.1.50 each may stand
+alone: `mon` or `month` is `1mon`). `bin` refuses others, such as `5mon`, `3q` or
+`1.5mon`, and so does the command:
 `Span '5mon' is not a calendar span Splunk's bin makes. Use 1, 2, 3, 4, 6 or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with y, for example span=1mon.`
 
 A monthly average for each host:
