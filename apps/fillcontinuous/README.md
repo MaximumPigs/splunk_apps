@@ -93,8 +93,8 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. Over events, Splunk's own event fields are left empty instead (see Behaviour worth knowing). |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
-| `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (none in a real-time search, see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
-| `end` | none | Finite epoch seconds, or the word `latest` for the search's own latest time (none in a real-time search). Extends the grid forwards, with `d` and `w` buckets on local midnight, `24h` buckets on `bin`'s fixed grid and calendar buckets on the 1st. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
+| `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (some searches have none, such as a real-time one: see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
+| `end` | none | Finite epoch seconds, or the word `latest` for the search's own latest time (some searches have none, such as a real-time one: see Examples). Extends the grid forwards, with `d` and `w` buckets on local midnight, `24h` buckets on `bin`'s fixed grid and calendar buckets on the 1st. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
 | `maxbuckets` | `100000` | Ceiling on grid size, guarding against a mistaken span. A whole number from 1 to 100000: it can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets × series. A whole number from 1 to 1000000: it can be lowered, not raised. |
 
@@ -117,8 +117,8 @@ so the search stops at once with the bucket limit's message (from 1.1.26). From
 1.1.29 that message names the earliest and latest time of the range it measured,
 so the row to look for is in the message:
 `Filling this range at span=86400 would need more than 100000 time buckets from 0 (1970-01-01 00:00:00 UTC) to 1e300. Widen the span or narrow the time range.`
-A time is written as Splunk writes `_time`, followed by its UTC date. One before
-year 1 or after year 9999 has no date and is rounded to six significant digits
+A time is written as epoch seconds without trailing decimal zeros, followed by
+its UTC date. One before year 1 or after year 9999 has no date and is rounded to six significant digits
 in scientific form (`1e300`), so look for a row close to it, not for that
 exact value: the row may be a little above or below it. When `start=` or `end=` is what pushes an edge past the rows, the edge is
 written `start=<time>` or `end=<time>`. When the message would pass the 256
@@ -395,9 +395,11 @@ Neither `maxbuckets` nor `maxrows` refuses them, as nothing is added. Earlier
 versions stopped with an error when the rows were all at one time. `start=` or
 `end=` asks for buckets beyond the data, so the span is still needed there, and
 without it the search stops with `Cannot infer a span from a single time
-bucket`. On an All time or real-time search `start=earliest` and `end=latest`
-have no time to read and count as not given: the rows come back, and the
-message ends `start= or end= in epoch seconds.`
+bucket`. A `start=earliest` or `end=latest` that has no time to read (an All
+time or real-time search, or a `where` clause that leaves the time out, see
+Examples) counts as not given. When neither `start` nor `end` is then in force,
+the rows come back, and the message ends
+`start= or end= in epoch seconds.`
 
 ## Examples
 
@@ -422,12 +424,33 @@ index=web earliest=-24h@h latest=@h
 
 Except in a real-time search (below), `start=earliest` and `end=latest` take
 the window the search ran over: the time picker's range, or an `earliest=` and
-`latest=` written in the search itself, as here. Every series gets the same
+`latest=` written in the search itself, as here (for `tstats` and `mstats` see
+below). Every series gets the same
 buckets that `timechart span=1h` shows for that window: `end` is exclusive,
 like `latest`, and the bucket that holds an unaligned `start` is included.
 Either keyword can be mixed with epoch seconds (`start=earliest
 end=1767312000`), and the words are not case sensitive. `start=latest` and
 `end=earliest` are refused.
+
+`tstats` and `mstats` can take their times in the `where` clause, and a time
+written there replaces the time picker's whole range. Give both `earliest=` and
+`latest=` there:
+
+```
+| tstats count where index=web earliest=-24h@h latest=@h by _time span=1h, host
+| fillcontinuous span=1h start=earliest end=latest by host
+```
+
+With only one of the two in the `where` clause, the search has no time for the
+other. With only `earliest=` there, Splunk gives the latest time as 2147483647
+(19 January 2038), and from 1.1.47 `end=latest` reads that as no latest time: it
+ends at the last bucket with data, and the search shows
+`fillcontinuous end=latest: the search has no latest time, so filling ends at the last bucket with data. To fill further on, give the search a latest time (for tstats or mstats, latest= in the where clause).`
+Earlier versions took it for a date and filled up to 19 January 2038, or stopped
+on the bucket or row limit. With only `latest=` there, `start=earliest` begins at
+the first bucket with data. A search that really is set to end at 2147483647
+looks the same to the command and also ends at the data; `end=2147483647` typed
+as a number is still taken as that date.
 
 A real-time search gives the command no earliest or latest time, although it has
 a window: once it is stopped, `start=earliest` begins at the first bucket with
@@ -436,7 +459,8 @@ data, `end=latest` ends at the last one, and an info message says so.
 A search over All time has no earliest or latest time, so there is nothing to fill
 out to: `start=earliest` then begins at the first bucket with data, and
 `end=latest` ends at the last one, and the search ends with an info message saying
-which. A search with an earliest time and no latest time falls back on `end` only.
+which. A search with an earliest time and no latest time, such as `tstats` with
+only `earliest=` in its `where` clause, falls back on `end` only.
 The bucket and row limits apply to the window as they do to any other range.
 
 Epoch seconds are still accepted, for a window the search does not have:
@@ -491,11 +515,14 @@ them too.
   added rows and the `marker` column are there. For a dashboard panel that shows
   them, use an ordinary time range, such as the last 5 minutes, and give the
   panel a refresh interval.
-- **`start=earliest` and `end=latest` on an All time or real-time search fill
-  nothing outside the data.** The bound that has no time to read falls back to
-  the first or last bucket with data, and an info message says so. Pick a time
-  range that is neither real-time nor All time, or give epoch seconds, to fill
-  the edges.
+- **`start=earliest` and `end=latest` fill nothing outside the data where the
+  search has no time to give them.** That is so on an All time or real-time
+  search, and for the side a `tstats` or `mstats` `where` clause leaves out when
+  it gives only `earliest=` or only `latest=` (see Examples). The bound falls
+  back to the first or last bucket with data, and an info message says so. To
+  fill the edges, give the search that time (in the `where` clause, for such a
+  `tstats` or `mstats` search), use a time range that is not real-time, or give
+  epoch seconds.
 - **`end` must be later than `start`.** From 1.1.13 an `end` that equals or
   precedes `start` stops the search with an error, because the range covers no
   time. Earlier versions accepted it and added rows for a range nobody asked for;
@@ -564,6 +591,13 @@ them too.
     `fillcontinuous added no rows: it passed through 3 row(s) with no numeric _time. It is text or not a finite number there: format _time only after this command, or turn text back into a time with strptime first.`
     When other rows have a numeric `_time`, those are filled and the warning is:
     `fillcontinuous passed through 1 row(s) with no numeric _time. It is text or not a finite number there: format _time and add totals only after this command, or turn text back into a time with strptime first.`
+    From 1.1.49 any value with an underscore counts as text, such as the date
+    `2026_01_02` (turn it back with `strptime(_time, "%Y_%m_%d")`) or
+    `1_767_225_600`. Before, both were read as numbers, so rows added around such
+    a date were at wrong times. A date in digits only is still read as epoch seconds, as the two
+    cannot be told apart: `20260102` is taken for a moment on 23 August 1970 (UTC),
+    and no warning calls it text. Turn it back with `strptime(_time, "%Y%m%d")`
+    before this command.
   - **Only some rows have no `_time`**, such as the totals row of `addcoltotals`
     or `appendpipe`. The others are filled as usual. Add totals after this command:
     `fillcontinuous passed through 1 row(s) with no numeric _time. Each row needs one _time value to be filled around: keep _time in every stats by list, add totals or change _time only after this command, and check any strptime format.`
@@ -683,6 +717,19 @@ them too.
   there is no meaningful zero for them. Real rows always keep every field they
   arrived with, including `_raw` and other `_` fields, even when a synthesised
   row is the first one written.
+- **An added row writes `_time` as the real rows do** (from 1.1.48). After
+  `bin _time span=250ms`, Splunk writes every time with three decimals, a whole
+  second as `1767225600.000`, and `stats ... by _time` and `xyseries` group by
+  that text. An added row takes the `_time` text of the first real row at the same
+  time, whatever its series. At a time with no real row it has as many decimals as
+  the real rows written as plain numbers all have (at most six), and more only
+  where the time needs them; when they differ in this, it has no trailing zeros,
+  as in `1767225600.25`. A real row's `_time` is never changed, so one time that
+  the input already writes two ways (two searches appended) stays two groups.
+  Before 1.1.48 an added row's decimals never ended in zero, so after
+  `bin _time span=250ms`, or beside rows written `1767225600.000`, a later
+  `stats ... by _time` or `xyseries` could give two rows for one time, each
+  holding only some of the series.
 - **Output is ordered by `_time`, then by the group-by values** as text, field by
   field, which is the order `stats by _time, ...` gives them: `10` comes before
   `2`, and upper case before lower case. Of two series that differ only in one

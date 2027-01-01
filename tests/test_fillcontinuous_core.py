@@ -883,6 +883,44 @@ def test_fill_passes_through_rows_without_a_usable_time():
     assert len(result.records) == 3 + 2      # 3 buckets, plus the 2 passed through
 
 
+@pytest.mark.parametrize("span", [None, 86400])
+@pytest.mark.parametrize("times", [
+    ("2026_01_02", "2026_01_03", "2026_01_04"),      # strftime %Y_%m_%d
+    ("12_30", "14_30", "16_30"),                     # strftime %H_%M
+    ("1_767_225_600", "1_767_398_400", "1_767_484_800"),
+    (" 2026_01_02 ", "2026_01_03", "2026_01_04"),
+])
+def test_fill_takes_a_time_holding_an_underscore_as_text(times, span):
+    # float() reads 2026_01_02 as 20260102, a moment in August 1970; Splunk does not.
+    records = [_record(when, host, "x", 1) for when, host in zip(times, ("A", "B", "A"))]
+
+    result = fill(records, ["host"], span=span)
+
+    assert (result.filled_count, result.skipped_count) == (0, 3)
+    assert result.records == records
+
+
+def test_one_underscore_date_among_epoch_rows_adds_nothing_of_its_own():
+    day, first = 86400, 1767225600
+    text = _record("2026_01_03", "A", "x", 9)
+
+    result = fill([_record(first, "A", "x", 1), text, _record(first + 2 * day, "A", "x", 3)],
+                  ["host"], span=day)
+
+    # Counts first: read as a number, the date adds some 20,000 rows.
+    assert (result.filled_count, result.skipped_count) == (1, 1)
+    assert [row["_time"] for row in result.records] == [
+        str(first), str(first + day), str(first + 2 * day), "2026_01_03"]
+    assert result.records[-1] == text
+
+
+@pytest.mark.parametrize("value", ["1767225600", "+10", " 10 ", "1e3", "20260102"])
+def test_fill_still_takes_the_other_forms_of_a_number_as_a_time(value):
+    result = fill([_record(value, "A", "x", 1)], ["host"], span=1)
+
+    assert result.skipped_count == 0
+
+
 def test_fill_returns_only_passthrough_when_nothing_is_timestamped():
     orphan = {"host": "A"}
     result = fill([orphan], ["host"], span=100)
@@ -1708,7 +1746,8 @@ def _day_rows(times):
 
 
 def _filled(result):
-    return [int(r["_time"]) for r in result.records if r["count"] == "0"]
+    # float first: rows written 1774569600.0 give added rows written the same way.
+    return [int(float(r["_time"])) for r in result.records if r["count"] == "0"]
 
 
 @pytest.mark.parametrize("times,span,filled", [
@@ -2003,6 +2042,13 @@ def test_parse_limit_accepts_what_the_sdk_validator_accepted():
     for value, expected in [("1", 1), ("100000", 100000), (" 10 ", 10),
                             ("+10", 10), ("1_0", 10), (10, 10)]:
         assert parse_limit("maxbuckets", value, 100000) == expected
+    assert parse_limit("maxrows", "1_0", 500000) == 10
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+def test_parse_range_bound_still_takes_an_underscore(name):
+    # Only _time reads an underscore as text: the options keep what the SDK validator took.
+    assert parse_range_bound(name, "1_0") == 10.0
 
 
 @pytest.mark.parametrize("value", [0, -5, 100001, 10 ** 9])
@@ -2380,6 +2426,13 @@ def test_is_search_bound_refuses_everything_else(name, text):
     ("start", None, None), ("start", "", None), ("end", None, None), ("end", "", None),
     ("start", 0, None), ("start", "0.000", None), ("start", -1, None),
     ("end", "+Infinity", None), ("end", float("inf"), None), ("end", "inf", None),
+    # What splunkd reports as the latest time of a tstats or mstats search whose
+    # where clause has earliest= and no latest=.
+    ("end", "2147483647.000000000", None), ("end", "2147483647.000", None),
+    ("end", "2147483647", None), ("end", 2147483647, None),
+    # Only that number, and only as the latest time.
+    ("end", "2147483646.000", 2147483646.0), ("end", "2147483648.000", 2147483648.0),
+    ("start", "2147483647.000", 2147483647.0),
 ])
 def test_search_bound_reads_what_the_info_file_holds(name, value, expected):
     assert search_bound(name, value) == expected
@@ -2425,12 +2478,21 @@ def test_the_core_never_treats_the_keyword_as_a_number(name, keyword):
 
 
 def test_all_time_notes_say_which_end_fell_back_and_why():
+    # Not "All time": a where clause with only earliest= or latest= gets them too.
     assert all_time_note("start") == (
-        "fillcontinuous start=earliest: the search has no earliest time "
-        "(All time), so filling starts at the first bucket with data.")
+        "fillcontinuous start=earliest: the search has no earliest time, so filling "
+        "starts at the first bucket with data. To fill further back, give the search "
+        "an earliest time (for tstats or mstats, earliest= in the where clause).")
     assert all_time_note("end") == (
-        "fillcontinuous end=latest: the search has no latest time "
-        "(All time), so filling ends at the last bucket with data.")
+        "fillcontinuous end=latest: the search has no latest time, so filling ends "
+        "at the last bucket with data. To fill further on, give the search a latest "
+        "time (for tstats or mstats, latest= in the where clause).")
+    for name in ("start", "end"):
+        assert len(all_time_note(name).encode("utf-8")) < 256
+
+
+def test_an_end_typed_as_the_no_latest_time_number_is_still_that_date():
+    assert parse_range_bound("end", "2147483647") == 2147483647.0
 
 
 # ---------------------------------------------------------------------------
@@ -4865,3 +4927,168 @@ def test_every_warning_for_rows_without_a_time_is_shown_whole(skipped, undated_o
     # The old advice, which the person has usually followed already.
     assert not re.search(r"\brun (bin|stats)\b|\bbin\b", text)
     assert ("without one value" in text) is (0 < undated < skipped)
+
+
+# ---------------------------------------------------------------------------
+# An added row writes _time as the real rows do (item 512)
+# ---------------------------------------------------------------------------
+
+# Splunk groups by the text of _time: .25 beside .250 is two groups for one time.
+NEW_YEAR = 1767225600
+
+
+def _bin_text(microseconds, decimals):
+    """_time as bin writes it: a fixed number of decimals, whole seconds included."""
+    sign = "-" if microseconds < 0 else ""
+    whole, fraction = divmod(abs(microseconds), 1000000)
+    return sign + str(whole) + ("." + ("%06d" % fraction)[:decimals] if decimals else "")
+
+
+def _texts(result):
+    return [r["_time"] for r in result.records]
+
+
+@pytest.mark.parametrize("span,step,decimals", [
+    ("250ms", 250000, 3), ("100ms", 100000, 3), ("1ds", 100000, 1),
+    ("25cs", 250000, 2), ("100us", 100, 6), ("1s", 1000000, 3), ("1s", 1000000, 0),
+])
+@pytest.mark.parametrize("second", [NEW_YEAR, 0, -NEW_YEAR])
+def test_added_rows_write_time_as_bin_does(span, step, decimals, second):
+    """Buckets between the rows and from start= and end=, a whole second among them."""
+    written = [_bin_text(second * 1000000 + k * step, decimals) for k in range(-5, 6)]
+    rows = [{"_time": written[k], "host": "a", "count": "1"} for k in (3, 7)]
+
+    result = fill(rows, ["host"], span=parse_span(span),
+                  range_start=float(written[0]),
+                  range_end=float(_bin_text(second * 1000000 + 6 * step, decimals)))
+
+    assert _texts(result) == written
+
+
+def test_two_series_group_by_the_text_of_time_into_one_group_per_bucket():
+    rows = [{"_time": t, "host": h, "count": "1"} for t, h in [
+        ("1767225600.000", "a"), ("1767225600.250", "b"),
+        ("1767225600.750", "a"), ("1767225601.250", "b")]]
+
+    result = fill(rows, ["host"], span=parse_span("250ms"))
+
+    hosts = collections.defaultdict(list)
+    for record in result.records:
+        hosts[record["_time"]].append(record["host"])
+    assert dict(hosts) == {
+        "1767225600.%s" % part: ["a", "b"] for part in ("000", "250", "500", "750")
+    } | {"1767225601.000": ["a", "b"], "1767225601.250": ["a", "b"]}
+
+
+def test_an_added_row_copies_the_first_spelling_in_its_bucket():
+    """Two searches appended. Real rows are never rewritten, and the counts differ,
+    so a bucket with no real row takes no trailing zeros."""
+    rows = [{"_time": "0.250", "host": "a"}, {"_time": "0.25", "host": "b"},
+            {"_time": "0.750", "host": "c"}]
+
+    result = fill(rows, ["host"], span=0.25)
+
+    assert [(r["_time"], r["host"]) for r in result.records] == [
+        ("0.250", "a"), ("0.25", "b"), ("0.250", "c"),
+        ("0.5", "a"), ("0.5", "b"), ("0.5", "c"),
+        ("0.750", "a"), ("0.750", "b"), ("0.750", "c"),
+    ]
+
+
+def test_rows_with_different_decimals_leave_empty_buckets_without_trailing_zeros():
+    rows = [{"_time": "3600.5"}, {"_time": "3603"}]
+
+    result = fill(rows, [], span=1, range_start=3599.5)
+
+    assert _texts(result) == ["3599.5", "3600.5", "3601.5", "3602.5", "3603"]
+
+
+def test_rows_with_different_decimals_still_give_their_own_text():
+    """A spelling that says nothing about decimals is copied like any other."""
+    rows = [{"_time": "1.7672256e9", "host": "a"}, {"_time": "1767225602.00", "host": "b"}]
+
+    result = fill(rows, ["host"], span=1)
+
+    assert _texts(result) == [
+        "1.7672256e9", "1.7672256e9", "1767225601.00", "1767225601.00",
+        "1767225602.00", "1767225602.00",
+    ]
+
+
+def test_ten_microsecond_rows_are_never_written_with_an_exponent():
+    rows = [{"_time": "0.000000"}, {"_time": "0.000030"}]
+
+    result = fill(rows, [], span=parse_span("10us"))
+
+    assert _texts(result) == ["0.000000", "0.000010", "0.000020", "0.000030"]
+
+
+def test_microsecond_rows_with_no_shared_decimals_are_never_written_with_an_exponent():
+    rows = [{"_time": "0"}, {"_time": "0.00003"}]
+
+    result = fill(rows, [], span=parse_span("10us"))
+
+    assert _texts(result) == ["0", "0.00001", "0.00002", "0.00003"]
+
+
+def test_a_float_step_just_short_of_a_whole_second_is_written_as_that_second():
+    rows = [{"_time": "1767225600.700"}, {"_time": "1767225601.300"}]
+
+    result = fill(rows, [], span=0.1)
+
+    assert _texts(result) == [
+        "1767225600.%d00" % tenth for tenth in (7, 8, 9)
+    ] + ["1767225601.%d00" % tenth for tenth in (0, 1, 2, 3)]
+
+
+def test_a_float_step_just_short_of_a_whole_second_gets_no_trailing_zero():
+    """0.3 + 9 * 0.3 is 2.9999999999999996. The counts differ, so it is 3, not 3.0."""
+    result = fill([{"_time": "0.3"}, {"_time": "3.90"}], [], span=0.3)
+
+    assert _texts(result)[9:11] == ["3", "3.3"]
+
+
+def test_a_time_far_from_today_is_written_without_the_floats_noise():
+    """Six forced decimals would give 10000000000.200001 and .799999."""
+    rows = [{"_time": "10000000000.0"}, {"_time": "10000000001.0"}]
+
+    result = fill(rows, [], span=0.2)
+
+    assert _texts(result)[1:-1] == ["10000000000.%d" % tenth for tenth in (2, 4, 6, 8)]
+
+
+def test_a_very_long_run_of_decimals_is_not_copied_into_empty_buckets():
+    zeros = "." + "0" * 100000
+    rows = [{"_time": "1767225600" + zeros}, {"_time": "1767225602" + zeros}]
+
+    result = fill(rows, [], span=1)
+
+    assert _texts(result)[1] == "1767225601.000000"
+
+
+def test_rows_at_whole_seconds_keep_every_digit_of_a_finer_bucket():
+    result = fill([{"_time": "0"}, {"_time": "1"}], [], span=0.25)
+
+    assert _texts(result) == ["0", "0.25", "0.5", "0.75", "1"]
+
+
+def test_a_time_given_as_a_number_is_not_copied_to_an_added_row():
+    rows = [{"_time": 0.25, "host": "a"}, {"_time": "0.250", "host": "b"},
+            {"_time": 0.75, "host": "c"}]
+
+    result = fill(rows, ["host"], span=0.25)
+
+    assert _texts(result) == [
+        0.25, "0.250", "0.250", "0.500", "0.500", "0.500", "0.750", "0.750", 0.75,
+    ]
+
+
+def test_real_rows_leave_with_the_time_text_they_came_with():
+    """Held against the texts, not the input rows: fill hands back the same objects,
+    so a row rewritten in place would equal itself."""
+    written = [" 3600.250 ", "3601", "3601.50000000"]
+    rows = [{"_time": t, "host": "a", "count": "1"} for t in written]
+
+    result = fill(rows, ["host"], span=0.25)
+
+    assert [r["_time"] for r in result.records if r["count"] == "1"] == written

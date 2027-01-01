@@ -272,6 +272,16 @@ def _binned_days(midnights, extra=""):
     )
 
 
+START_NOTE = (
+    "fillcontinuous start=earliest: the search has no earliest time, so filling starts at "
+    "the first bucket with data. To fill further back, give the search an earliest time "
+    "(for tstats or mstats, earliest= in the where clause).")
+END_NOTE = (
+    "fillcontinuous end=latest: the search has no latest time, so filling ends at the last "
+    "bucket with data. To fill further on, give the search a latest time (for tstats or "
+    "mstats, latest= in the where clause).")
+
+
 def _epochs(rows):
     return [int(row["epoch"]) for row in rows]
 
@@ -1333,7 +1343,7 @@ def test_an_all_time_search_of_one_bucket_keeps_its_row_and_asks_for_epoch_secon
                 " | eval epoch=_time | table epoch host count")
     assert _epochs(body.get("results", [])) == [T0], body
     texts = _texts(body)
-    assert "start=earliest: the search has no earliest time (All time)" in texts, body
+    assert "start=earliest: the search has no earliest time, so filling" in texts, body
     assert ONE_BUCKET_NOTE + " in epoch seconds." in texts, body
 
 
@@ -1540,8 +1550,53 @@ def test_an_all_time_search_fills_only_between_the_datas_own_buckets(splunk):
     assert len(rows) == 6, body
     assert sorted(set(_epochs(rows))) == [T0, T0 + 3600, T0 + 7200], rows
     texts = " ".join(m.get("text", "") for m in body.get("messages", []))
-    assert "start=earliest: the search has no earliest time (All time)" in texts, body
-    assert "end=latest: the search has no latest time (All time)" in texts, body
+    assert START_NOTE in texts, body
+    assert END_NOTE in texts, body
+
+
+# tstats and mstats take their times in the where clause. With only earliest=
+# there, Splunk reports the latest time as 2147483647 (19 January 2038).
+_WHERE_TIME_SEARCHES = {
+    "tstats": "| tstats count where index=_internal earliest=-15m@m %s by _time span=1m ",
+    "mstats": "| mstats count(_value) as count where index=_metrics metric_name=* "
+              "earliest=-15m@m %s span=1m ",
+}
+
+
+@pytest.mark.parametrize("command_name", sorted(_WHERE_TIME_SEARCHES))
+def test_end_latest_ends_at_the_data_when_the_where_clause_has_no_latest(splunk, command_name):
+    """It filled every bucket up to 2038, or stopped on the bucket limit."""
+    # The five oldest minutes, without the third: rows still arriving do not matter.
+    body = _run(splunk, _WHERE_TIME_SEARCHES[command_name] % ""
+                + "| sort 0 _time | head 5 | streamstats count as n | where n!=3 "
+                "| eval host=\"a\" | table _time host count "
+                "| fillcontinuous span=1m marker=f start=earliest end=latest by host "
+                "| addinfo | eval epoch=_time, hi=info_max_time | table epoch host count f hi")
+    rows = body.get("results", [])
+    said = [m.get("text", "") for m in body.get("messages", [])]
+    assert rows, body
+    # The premise: should Splunk report no latest time another way, say so.
+    assert float(rows[0]["hi"]) == 2147483647, rows
+    first = _epochs(rows)[0]
+    assert _epochs(rows) == [first + 60 * i for i in range(5)], body
+    assert [r["f"] for r in rows] == ["0", "0", "1", "0", "0"], rows
+    assert END_NOTE in said, said
+    assert START_NOTE not in said, said
+
+
+@pytest.mark.parametrize("command_name", sorted(_WHERE_TIME_SEARCHES))
+def test_end_latest_uses_a_latest_time_given_in_the_where_clause(splunk, command_name):
+    """What the message advises: give the search a latest time."""
+    body = _run(splunk, _WHERE_TIME_SEARCHES[command_name] % "latest=@m"
+                + "| sort 0 _time | head 5 | eval host=\"a\" "
+                "| table _time host count "
+                "| fillcontinuous span=1m start=earliest end=latest by host "
+                "| addinfo | eval epoch=_time, hi=info_max_time | table epoch host count hi")
+    rows = body.get("results", [])
+    said = [m.get("text", "") for m in body.get("messages", [])]
+    assert rows, body
+    assert _epochs(rows)[-1] == int(float(rows[0]["hi"])) - 60, body
+    assert START_NOTE not in said and END_NOTE not in said, said
 
 
 def test_a_search_with_an_earliest_and_no_latest_falls_back_on_end_only(splunk):
@@ -2010,8 +2065,10 @@ def _warnings(body):
     ('| eval _time=strftime(_time, "%F %H:00") | stats count by _time host ', 3, _AS_TEXT),
     ('| eval _time=strftime(_time, "%F %H:00") | stats count by _time host | addcoltotals ',
      4, _BOTH % (1, 3)),
+    # Python's float() reads 2026_01_01_11 as a number; Splunk does not. The hour keeps three rows.
+    ('| eval _time=strftime(_time, "%Y_%m_%d_%H") | stats count by _time host ', 3, _AS_TEXT),
 ], ids=["left-out-of-by", "renamed", "empty", "several-values", "strptime-format", "strftime",
-        "text-and-totals"])
+        "text-and-totals", "strftime-underscores"])
 def test_rows_that_all_lack_a_usable_time_come_back_with_the_fix_named(splunk, before, count,
                                                                        advice):
     given = _run(splunk, _HOURLY + before)
@@ -2831,7 +2888,7 @@ def test_a_real_time_search_shows_the_added_rows_once_it_is_stopped(splunk):
             "time, so filling starts at the first bucket with data.") in said, said
     assert ("fillcontinuous end=latest: a real-time search gives the command no latest "
             "time, so filling ends at the last bucket with data.") in said, said
-    assert not [text for text in said if "All time" in text], said
+    assert START_NOTE not in said and END_NOTE not in said, said
 
 
 @pytest.mark.parametrize("option,expected", [
@@ -2863,3 +2920,61 @@ def test_the_preview_of_an_ordinary_running_search_has_no_added_rows(splunk):
 
     assert not state["isRealTimeSearch"]
     assert "f" not in [field["name"] for field in preview["fields"]], preview["fields"]
+
+
+# ---------------------------------------------------------------------------
+# An added row writes _time as the real rows do (item 512)
+# ---------------------------------------------------------------------------
+
+# Two hosts binned at 250ms. The whole second T0+1 has no real row.
+_QUARTER_SECONDS = (
+    "| makeresults count=4 | streamstats count as n "
+    "| eval _time=%d + case(n==1,0, n==2,0.25, n==3,0.75, n==4,1.25), "
+    "host=if(n==1 OR n==3, \"a\", \"b\") "
+    "| bin _time span=250ms | stats count by _time host "
+    "| fillcontinuous span=250ms by host" % T0
+)
+# Rows never binned, written with three decimals, filled a second at a time.
+_THREE_DECIMALS = (
+    "| makeresults count=4 | streamstats count as n "
+    "| eval _time=%d + case(n==1,0, n==2,1, n==3,3, n==4,4), "
+    "host=if(n==1 OR n==3, \"a\", \"b\"), _time=printf(\"%%.3f\", _time), count=1 "
+    "| table _time host count "
+    "| fillcontinuous span=1s by host" % T0
+)
+
+
+@pytest.mark.parametrize("spl,buckets", [(_QUARTER_SECONDS, 6), (_THREE_DECIMALS, 5)],
+                         ids=["250ms", "three-decimals-1s"])
+def test_stats_by_time_sees_one_group_per_filled_bucket(search, spl, buckets):
+    rows = search(spl + " | stats dc(host) as hosts by _time")
+
+    assert [row["hosts"] for row in rows] == ["2"] * buckets, rows
+
+
+def test_xyseries_gets_one_row_per_filled_bucket_with_no_empty_cell(search):
+    rows = search(_QUARTER_SECONDS + " | xyseries _time host count")
+
+    assert len(rows) == 6, rows
+    assert all(row.get("a") in ("0", "1") and row.get("b") in ("0", "1") for row in rows), rows
+
+
+@pytest.mark.parametrize("span,step,made", [
+    ("250ms", 0.25, "bin _time span=250ms"),
+    ("100ms", 0.1, "bin _time span=100ms"),
+    ("100us", 0.0001, "bin _time span=100us"),
+    ("1s", 1, "eval _time=printf(\"%.3f\", _time)"),
+])
+def test_added_rows_write_time_as_splunk_writes_the_real_rows(search, span, step, made):
+    """Against Splunk's own text for the same six buckets, a whole second among them."""
+    def texts(count, offset, then=""):
+        return [row["t"] for row in search(
+            "| makeresults count=%d | streamstats count as n | eval host=\"a\", _time=%d + %s * %s "
+            "| %s %s | eval t=_time.\"\" | table t" % (count, T0, offset, step, made, then))]
+
+    real = texts(6, "(n-3)")
+    # Premise: six buckets, each written with decimals.
+    assert len(set(real)) == 6 and all("." in text for text in real), real
+
+    # Only the first and the last are real; the four between are added.
+    assert texts(2, "if(n==1, -2, 3)", "| fillcontinuous span=%s by host" % span) == real
