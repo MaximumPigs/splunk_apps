@@ -1708,7 +1708,8 @@ def _day_rows(times):
 
 
 def _filled(result):
-    return [int(r["_time"]) for r in result.records if r["count"] == "0"]
+    # float first: rows written 1774569600.0 give added rows written the same way.
+    return [int(float(r["_time"])) for r in result.records if r["count"] == "0"]
 
 
 @pytest.mark.parametrize("times,span,filled", [
@@ -4881,3 +4882,168 @@ def test_every_warning_for_rows_without_a_time_is_shown_whole(skipped, undated_o
     # The old advice, which the person has usually followed already.
     assert not re.search(r"\brun (bin|stats)\b|\bbin\b", text)
     assert ("without one value" in text) is (0 < undated < skipped)
+
+
+# ---------------------------------------------------------------------------
+# An added row writes _time as the real rows do (item 512)
+# ---------------------------------------------------------------------------
+
+# Splunk groups by the text of _time: .25 beside .250 is two groups for one time.
+NEW_YEAR = 1767225600
+
+
+def _bin_text(microseconds, decimals):
+    """_time as bin writes it: a fixed number of decimals, whole seconds included."""
+    sign = "-" if microseconds < 0 else ""
+    whole, fraction = divmod(abs(microseconds), 1000000)
+    return sign + str(whole) + ("." + ("%06d" % fraction)[:decimals] if decimals else "")
+
+
+def _texts(result):
+    return [r["_time"] for r in result.records]
+
+
+@pytest.mark.parametrize("span,step,decimals", [
+    ("250ms", 250000, 3), ("100ms", 100000, 3), ("1ds", 100000, 1),
+    ("25cs", 250000, 2), ("100us", 100, 6), ("1s", 1000000, 3), ("1s", 1000000, 0),
+])
+@pytest.mark.parametrize("second", [NEW_YEAR, 0, -NEW_YEAR])
+def test_added_rows_write_time_as_bin_does(span, step, decimals, second):
+    """Buckets between the rows and from start= and end=, a whole second among them."""
+    written = [_bin_text(second * 1000000 + k * step, decimals) for k in range(-5, 6)]
+    rows = [{"_time": written[k], "host": "a", "count": "1"} for k in (3, 7)]
+
+    result = fill(rows, ["host"], span=parse_span(span),
+                  range_start=float(written[0]),
+                  range_end=float(_bin_text(second * 1000000 + 6 * step, decimals)))
+
+    assert _texts(result) == written
+
+
+def test_two_series_group_by_the_text_of_time_into_one_group_per_bucket():
+    rows = [{"_time": t, "host": h, "count": "1"} for t, h in [
+        ("1767225600.000", "a"), ("1767225600.250", "b"),
+        ("1767225600.750", "a"), ("1767225601.250", "b")]]
+
+    result = fill(rows, ["host"], span=parse_span("250ms"))
+
+    hosts = collections.defaultdict(list)
+    for record in result.records:
+        hosts[record["_time"]].append(record["host"])
+    assert dict(hosts) == {
+        "1767225600.%s" % part: ["a", "b"] for part in ("000", "250", "500", "750")
+    } | {"1767225601.000": ["a", "b"], "1767225601.250": ["a", "b"]}
+
+
+def test_an_added_row_copies_the_first_spelling_in_its_bucket():
+    """Two searches appended. Real rows are never rewritten, and the counts differ,
+    so a bucket with no real row takes no trailing zeros."""
+    rows = [{"_time": "0.250", "host": "a"}, {"_time": "0.25", "host": "b"},
+            {"_time": "0.750", "host": "c"}]
+
+    result = fill(rows, ["host"], span=0.25)
+
+    assert [(r["_time"], r["host"]) for r in result.records] == [
+        ("0.250", "a"), ("0.25", "b"), ("0.250", "c"),
+        ("0.5", "a"), ("0.5", "b"), ("0.5", "c"),
+        ("0.750", "a"), ("0.750", "b"), ("0.750", "c"),
+    ]
+
+
+def test_rows_with_different_decimals_leave_empty_buckets_without_trailing_zeros():
+    rows = [{"_time": "3600.5"}, {"_time": "3603"}]
+
+    result = fill(rows, [], span=1, range_start=3599.5)
+
+    assert _texts(result) == ["3599.5", "3600.5", "3601.5", "3602.5", "3603"]
+
+
+def test_rows_with_different_decimals_still_give_their_own_text():
+    """A spelling that says nothing about decimals is copied like any other."""
+    rows = [{"_time": "1.7672256e9", "host": "a"}, {"_time": "1767225602.00", "host": "b"}]
+
+    result = fill(rows, ["host"], span=1)
+
+    assert _texts(result) == [
+        "1.7672256e9", "1.7672256e9", "1767225601.00", "1767225601.00",
+        "1767225602.00", "1767225602.00",
+    ]
+
+
+def test_ten_microsecond_rows_are_never_written_with_an_exponent():
+    rows = [{"_time": "0.000000"}, {"_time": "0.000030"}]
+
+    result = fill(rows, [], span=parse_span("10us"))
+
+    assert _texts(result) == ["0.000000", "0.000010", "0.000020", "0.000030"]
+
+
+def test_microsecond_rows_with_no_shared_decimals_are_never_written_with_an_exponent():
+    rows = [{"_time": "0"}, {"_time": "0.00003"}]
+
+    result = fill(rows, [], span=parse_span("10us"))
+
+    assert _texts(result) == ["0", "0.00001", "0.00002", "0.00003"]
+
+
+def test_a_float_step_just_short_of_a_whole_second_is_written_as_that_second():
+    rows = [{"_time": "1767225600.700"}, {"_time": "1767225601.300"}]
+
+    result = fill(rows, [], span=0.1)
+
+    assert _texts(result) == [
+        "1767225600.%d00" % tenth for tenth in (7, 8, 9)
+    ] + ["1767225601.%d00" % tenth for tenth in (0, 1, 2, 3)]
+
+
+def test_a_float_step_just_short_of_a_whole_second_gets_no_trailing_zero():
+    """0.3 + 9 * 0.3 is 2.9999999999999996. The counts differ, so it is 3, not 3.0."""
+    result = fill([{"_time": "0.3"}, {"_time": "3.90"}], [], span=0.3)
+
+    assert _texts(result)[9:11] == ["3", "3.3"]
+
+
+def test_a_time_far_from_today_is_written_without_the_floats_noise():
+    """Six forced decimals would give 10000000000.200001 and .799999."""
+    rows = [{"_time": "10000000000.0"}, {"_time": "10000000001.0"}]
+
+    result = fill(rows, [], span=0.2)
+
+    assert _texts(result)[1:-1] == ["10000000000.%d" % tenth for tenth in (2, 4, 6, 8)]
+
+
+def test_a_very_long_run_of_decimals_is_not_copied_into_empty_buckets():
+    zeros = "." + "0" * 100000
+    rows = [{"_time": "1767225600" + zeros}, {"_time": "1767225602" + zeros}]
+
+    result = fill(rows, [], span=1)
+
+    assert _texts(result)[1] == "1767225601.000000"
+
+
+def test_rows_at_whole_seconds_keep_every_digit_of_a_finer_bucket():
+    result = fill([{"_time": "0"}, {"_time": "1"}], [], span=0.25)
+
+    assert _texts(result) == ["0", "0.25", "0.5", "0.75", "1"]
+
+
+def test_a_time_given_as_a_number_is_not_copied_to_an_added_row():
+    rows = [{"_time": 0.25, "host": "a"}, {"_time": "0.250", "host": "b"},
+            {"_time": 0.75, "host": "c"}]
+
+    result = fill(rows, ["host"], span=0.25)
+
+    assert _texts(result) == [
+        0.25, "0.250", "0.250", "0.500", "0.500", "0.500", "0.750", "0.750", 0.75,
+    ]
+
+
+def test_real_rows_leave_with_the_time_text_they_came_with():
+    """Held against the texts, not the input rows: fill hands back the same objects,
+    so a row rewritten in place would equal itself."""
+    written = [" 3600.250 ", "3601", "3601.50000000"]
+    rows = [{"_time": t, "host": "a", "count": "1"} for t in written]
+
+    result = fill(rows, ["host"], span=0.25)
+
+    assert [r["_time"] for r in result.records if r["count"] == "1"] == written

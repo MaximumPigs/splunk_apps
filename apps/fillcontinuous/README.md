@@ -117,8 +117,8 @@ so the search stops at once with the bucket limit's message (from 1.1.26). From
 1.1.29 that message names the earliest and latest time of the range it measured,
 so the row to look for is in the message:
 `Filling this range at span=86400 would need more than 100000 time buckets from 0 (1970-01-01 00:00:00 UTC) to 1e300. Widen the span or narrow the time range.`
-A time is written as Splunk writes `_time`, followed by its UTC date. One before
-year 1 or after year 9999 has no date and is rounded to six significant digits
+A time is written as epoch seconds without trailing decimal zeros, followed by
+its UTC date. One before year 1 or after year 9999 has no date and is rounded to six significant digits
 in scientific form (`1e300`), so look for a row close to it, not for that
 exact value: the row may be a little above or below it. When `start=` or `end=` is what pushes an edge past the rows, the edge is
 written `start=<time>` or `end=<time>`. When the message would pass the 256
@@ -710,6 +710,19 @@ them too.
   there is no meaningful zero for them. Real rows always keep every field they
   arrived with, including `_raw` and other `_` fields, even when a synthesised
   row is the first one written.
+- **An added row writes `_time` as the real rows do** (from 1.1.48). After
+  `bin _time span=250ms`, Splunk writes every time with three decimals, a whole
+  second as `1767225600.000`, and `stats ... by _time` and `xyseries` group by
+  that text. An added row takes the `_time` text of the first real row at the same
+  time, whatever its series. At a time with no real row it has as many decimals as
+  the real rows written as plain numbers all have (at most six), and more only
+  where the time needs them; when they differ in this, it has no trailing zeros,
+  as in `1767225600.25`. A real row's `_time` is never changed, so one time that
+  the input already writes two ways (two searches appended) stays two groups.
+  Before 1.1.48 an added row's decimals never ended in zero, so after
+  `bin _time span=250ms`, or beside rows written `1767225600.000`, a later
+  `stats ... by _time` or `xyseries` could give two rows for one time, each
+  holding only some of the series.
 - **Output is ordered by `_time`, then by the group-by values** as text, field by
   field, which is the order `stats by _time, ...` gives them: `10` comes before
   `2`, and upper case before lower case. Of two series that differ only in one

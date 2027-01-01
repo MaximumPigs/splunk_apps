@@ -2918,3 +2918,61 @@ def test_the_preview_of_an_ordinary_running_search_has_no_added_rows(splunk):
 
     assert not state["isRealTimeSearch"]
     assert "f" not in [field["name"] for field in preview["fields"]], preview["fields"]
+
+
+# ---------------------------------------------------------------------------
+# An added row writes _time as the real rows do (item 512)
+# ---------------------------------------------------------------------------
+
+# Two hosts binned at 250ms. The whole second T0+1 has no real row.
+_QUARTER_SECONDS = (
+    "| makeresults count=4 | streamstats count as n "
+    "| eval _time=%d + case(n==1,0, n==2,0.25, n==3,0.75, n==4,1.25), "
+    "host=if(n==1 OR n==3, \"a\", \"b\") "
+    "| bin _time span=250ms | stats count by _time host "
+    "| fillcontinuous span=250ms by host" % T0
+)
+# Rows never binned, written with three decimals, filled a second at a time.
+_THREE_DECIMALS = (
+    "| makeresults count=4 | streamstats count as n "
+    "| eval _time=%d + case(n==1,0, n==2,1, n==3,3, n==4,4), "
+    "host=if(n==1 OR n==3, \"a\", \"b\"), _time=printf(\"%%.3f\", _time), count=1 "
+    "| table _time host count "
+    "| fillcontinuous span=1s by host" % T0
+)
+
+
+@pytest.mark.parametrize("spl,buckets", [(_QUARTER_SECONDS, 6), (_THREE_DECIMALS, 5)],
+                         ids=["250ms", "three-decimals-1s"])
+def test_stats_by_time_sees_one_group_per_filled_bucket(search, spl, buckets):
+    rows = search(spl + " | stats dc(host) as hosts by _time")
+
+    assert [row["hosts"] for row in rows] == ["2"] * buckets, rows
+
+
+def test_xyseries_gets_one_row_per_filled_bucket_with_no_empty_cell(search):
+    rows = search(_QUARTER_SECONDS + " | xyseries _time host count")
+
+    assert len(rows) == 6, rows
+    assert all(row.get("a") in ("0", "1") and row.get("b") in ("0", "1") for row in rows), rows
+
+
+@pytest.mark.parametrize("span,step,made", [
+    ("250ms", 0.25, "bin _time span=250ms"),
+    ("100ms", 0.1, "bin _time span=100ms"),
+    ("100us", 0.0001, "bin _time span=100us"),
+    ("1s", 1, "eval _time=printf(\"%.3f\", _time)"),
+])
+def test_added_rows_write_time_as_splunk_writes_the_real_rows(search, span, step, made):
+    """Against Splunk's own text for the same six buckets, a whole second among them."""
+    def texts(count, offset, then=""):
+        return [row["t"] for row in search(
+            "| makeresults count=%d | streamstats count as n | eval host=\"a\", _time=%d + %s * %s "
+            "| %s %s | eval t=_time.\"\" | table t" % (count, T0, offset, step, made, then))]
+
+    real = texts(6, "(n-3)")
+    # Premise: six buckets, each written with decimals.
+    assert len(set(real)) == 6 and all("." in text for text in real), real
+
+    # Only the first and the last are real; the four between are added.
+    assert texts(2, "if(n==1, -2, 3)", "| fillcontinuous span=%s by host" % span) == real

@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.47.
+Last reviewed against app version 1.1.48.
 
 
 ===============================================================================
@@ -306,6 +306,15 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
 
 ### Things worth knowing
 
+- An added row writes `_time` as the real rows do, so that `stats ... by _time`
+  and `xyseries` after the command see one bucket, not two (from 1.1.48). It takes
+  the `_time` text of the first real row at the same time. At a time with no real
+  row it has as many decimals as the real rows written as plain numbers all have
+  (at most six), and more only where the time needs them; when they differ, no
+  trailing zeros. A real row's `_time` is never changed, so one time that the
+  input already writes two ways stays two groups. Before 1.1.48, after
+  `bin _time span=250ms` or beside rows written `1767225600.000`, those searches
+  could give two rows for one time.
 - Rows are added when the search finishes, not in previews. While a search is
   still running, the preview on Splunk Web's search page shows the results
   without the added rows and without the `marker` column. That is not a fault,

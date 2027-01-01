@@ -2341,6 +2341,11 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     bin does not take on the local clock. Rows all in one time bucket, with no
     ``span`` and no ``range_start`` or ``range_end``, come back with no row
     added: ``bucket_count`` is then 1 and the result's ``span`` is None.
+    An added row's ``_time`` is that of the first real row at the same time
+    whose ``_time`` is text, whatever its series. Where there is none it has
+    as many decimals as the real rows' plain numbers all have, at most six and
+    never fewer than the time needs to the microsecond; when their counts
+    differ, no trailing zeros.
     ``utc_offset`` is passed to ``build_grid`` or, for a calendar span, to
     ``build_calendar_grid``. When any row with a numeric ``_time`` is an event
     (_is_event), Splunk's own event fields have no value on the added rows,
@@ -2375,6 +2380,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     passthrough = []
     undated_count = 0
     observed_times = set()
+    time_texts = {}
     occupied = set()
     series_order = []
     series_seen = set()
@@ -2407,6 +2413,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
         observed_times.add(moment)
         occupied.add((key, _quantise(moment)))
+        if isinstance(record["_time"], str):
+            time_texts.setdefault(_quantise(moment), record["_time"])
         originals.append((moment, key, record))
         events = events or _is_event(record)
 
@@ -2530,6 +2538,16 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             record[marker_field] = "0"
         output.append((moment, sort_keys[key], record))
 
+    # Splunk groups by the text of _time, so an added row must write a time as
+    # the real rows at it do: .25 beside .250 is two groups. Worked out once for
+    # each bucket, not for each added row.
+    decimals = _shared_decimals(record["_time"] for _, _, record in originals)
+    buckets = []
+    for bucket in grid:
+        identity = _quantise(bucket)
+        text = time_texts.get(identity) or _bucket_time(bucket, decimals)
+        buckets.append((bucket, identity, text))
+
     filled_count = 0
     for key in series_order:
         # A field that was absent on the real rows stays absent, rather than
@@ -2542,15 +2560,15 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             if value is not None
         ]
         sort_key = sort_keys[key]
-        for bucket in grid:
-            if (key, _quantise(bucket)) in occupied:
+        for bucket, identity, time_text in buckets:
+            if (key, identity) in occupied:
                 continue
-            synthetic = {"_time": _format_time(bucket)}
+            synthetic = {"_time": time_text}
             synthetic.update(group_values)
             synthetic.update(filled_values)
             if span_field_present:
                 synthetic["_span"] = (
-                    _format_number(lengths[_quantise(bucket)]) if calendar else span_value)
+                    _format_number(lengths[identity]) if calendar else span_value)
             if marker_field:
                 synthetic[marker_field] = "1"
             output.append((bucket, sort_key, synthetic))
@@ -2656,8 +2674,49 @@ def _sortable(key):
 
 
 def _format_time(moment):
-    """Render an epoch the way Splunk writes ``_time``."""
+    """Render an epoch for a message: without trailing zeros.
+
+    Not what a filled row carries; see _bucket_time.
+    """
     return _format_number(moment)
+
+
+# A _time whose decimals can be counted; 1.7672256e9 says nothing about them.
+_PLAIN_DECIMAL = re.compile(r"-?[0-9]+(?:\.([0-9]*))?\Z")
+_MAX_DECIMALS = 6
+
+
+def _shared_decimals(texts):
+    """How many decimals the plain numbers among ``texts`` are all written with.
+
+    0 when they differ or there is none, so that added rows are then written without trailing
+    zeros. At most _MAX_DECIMALS: a _time with 100,000 zeros must not be padded
+    onto every added row.
+    """
+    counts = set()
+    for text in texts:
+        match = _PLAIN_DECIMAL.match(text) if isinstance(text, str) else None
+        if match:
+            counts.add(len(match.group(1) or ""))
+    return min(counts.pop(), _MAX_DECIMALS) if len(counts) == 1 else 0
+
+
+def _bucket_time(moment, decimals):
+    """``_time`` for an added row at a time no real row has as text.
+
+    With at least ``decimals`` decimals, and never fewer than the time needs to
+    the microsecond.
+    """
+    # Rounded first: stepping by a float can land on 1767225600.9999999, which
+    # is the whole second after it. Then never with an exponent, which
+    # _format_number writes under 0.0001.
+    rounded = round(moment, 6)
+    text = _format_number(rounded)
+    if "e" in text:
+        text = ("%.6f" % rounded).rstrip("0")
+    whole, _, fraction = text.partition(".")
+    fraction = fraction.ljust(decimals, "0")
+    return whole + "." + fraction if fraction else whole
 
 
 def _utc_date(moment):
@@ -2679,8 +2738,8 @@ def _utc_date(moment):
 def edge_time_text(moment, option=None, with_date=True):
     """An edge of a refused range as a person reads it: ``[start=|end=]<epoch>[ (<date> UTC)]``.
 
-    A time inside years 1 to 9999 is written as Splunk writes ``_time`` and, with
-    ``with_date``, its UTC date. One outside them has no date and is rounded to
+    A time inside years 1 to 9999 is written as an epoch number without trailing
+    zeros and, with ``with_date``, its UTC date. One outside them has no date and is rounded to
     six significant digits in scientific form (``1e300``): the exact value of a
     1e300 is 301 digits, and nobody can search for it by equality anyway.
     """
