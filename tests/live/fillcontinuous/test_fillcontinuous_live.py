@@ -732,6 +732,40 @@ def test_a_calendar_span_bin_does_not_make_is_refused_whole(splunk, span):
     assert text.endswith("or 1 to 70 with y, for example span=1mon."), text
 
 
+# A unit alone is one of that unit, as in bin and timechart (#520). London over
+# the clocks going back, where a d taken as 24 hours would differ.
+@pytest.mark.parametrize("unit,days,buckets", [
+    ("h", ("2026-10-24", "2026-10-26"), 50),
+    ("d", ("2026-10-23", "2026-10-27"), 5),
+    ("w", ("2026-10-14", "2026-11-04"), 4),
+    ("MON", ("2026-01-10", "2026-04-06"), 4),
+])
+def test_a_span_that_is_a_unit_alone_fills_like_one_of_it(splunk, unit, days, buckets):
+    events = _events_on((days[0], 1), (days[1], 2))
+    alone = splunk.oneshot(_filled(events, unit) + SHOWN, tz="Europe/London")
+    one = splunk.oneshot(_filled(events, "1" + unit) + SHOWN, tz="Europe/London")
+    assert len(one) == buckets, one
+    assert alone == one
+
+
+def test_a_millisecond_span_may_be_a_unit_alone(splunk):
+    events = ("| makeresults count=2 | streamstats count as n "
+              "| eval _time=%d + if(n==2, 0.005, 0), v=n, host=\"a\" "
+              "| table _time host v" % T0)
+    alone = splunk.oneshot(_filled(events, "ms") + SHOWN, tz="UTC")
+    one = splunk.oneshot(_filled(events, "1ms") + SHOWN, tz="UTC")
+    assert len(one) == 6, one
+    assert alone == one
+
+
+def test_a_span_that_is_no_unit_is_refused_with_the_units_listed(splunk):
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous span=abc by host")
+    assert rows == [], rows
+    assert _command_message(text).rstrip() == (
+        "Unknown span unit 'abc' in 'abc'. Supported units are us, ms, cs, ds, s, "
+        "m (minutes), h, d, w, mon, q and y."), text
+
+
 def _warned(splunk, spl, tz):
     """(the command's warnings and errors, the result rows) of a search that runs."""
     body = _run(splunk, spl, earliest="-24h", latest="now", tz=tz)

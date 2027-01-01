@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.49.
+Last reviewed against app version 1.1.50.
 
 
 ===============================================================================
@@ -180,7 +180,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one, and rows all in one time bucket need none. A span typed in h or a shorter unit, or as a bare number, is a fixed length however long: 24h is not 1d. |
+| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). From 1.1.50 a unit may stand alone and means one of it, as in bin: h is 1h, d is 1d and mon is 1mon. When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one, and rows all in one time bucket need none. A span typed in h or a shorter unit, or as a bare number, is a fixed length however long: 24h is not 1d. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. Over events, Splunk's own event fields are left empty instead (see Things worth knowing). |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows when span is the one the search binned the rows at. An All time or real-time search has no earliest or latest to read, and a tstats or mstats where clause with only one of earliest= and latest= gives only that one: where there is none, the grid begins or ends at the first or last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
@@ -573,9 +573,11 @@ midnight. For counts and sums, bin by day, fill at `span=1d`, then add
 
 **"Could not read span '...'" or "Unknown span unit '...'"**
 
-The span was not a number followed by a supported unit. Valid examples: 30s,
-5m, 1h, 12h, 1d, 1w, 1mon, 1q, 1y. Supported units are us, ms, cs, ds, s, m
-(minutes), h, d, w, mon, q and y.
+The span was blank, was in no form the command reads (a number, a unit, or a
+number followed by a unit), or named a unit the command does not have. Valid
+examples: 30s, 5m, 1h, 12h, 1d, 1w, 1mon, 1q, 1y. Supported units are us, ms,
+cs, ds, s, m (minutes), h, d, w, mon, q and y. From 1.1.50 a unit alone means
+one of it (h is 1h).
 
 **"Filling N bucket(s) across M series would produce X rows, over the ... limit"**
 

@@ -143,7 +143,10 @@ _SHOWN_BYTES = 40
 
 _FIELD_CHARS = "letters, digits, _, . and -, not starting with a digit"
 
-_SPAN_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+# The number may be left out, as bin and timechart allow (h is 1h); a letter must
+# then come next, so a blank span is still no span. For text already stripped: a
+# second \s* at the end made a long run of spaces take quadratic time.
+_SPAN_PATTERN = re.compile(r"^(\d+(?:\.\d+)?|(?=[a-zA-Z]))\s*([a-zA-Z]*)$")
 
 # The fixed-width units; calendar ones are below. Splunk reads a bare "m" as
 # minutes and "mon" as months, so the two must not be conflated.
@@ -1114,14 +1117,14 @@ def parse_span(text):
     if text is None:
         raise FillContinuousError("A span is required but none was given.")
 
-    match = _SPAN_PATTERN.match(str(text))
+    match = _SPAN_PATTERN.match(str(text).strip())
     if match is None:
         raise FillContinuousError(
             "Could not read span '%s'. Use a number followed by a unit, "
             "for example 30s, 5m, 1h or 1d." % (shown(text),)
         )
 
-    magnitude, unit = match.group(1), match.group(2).lower()
+    magnitude, unit = match.group(1) or "1", match.group(2).lower()
 
     if unit in _CALENDAR_UNITS:
         unit = _CALENDAR_UNITS[unit]

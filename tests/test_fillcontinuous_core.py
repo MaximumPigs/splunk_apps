@@ -159,7 +159,55 @@ def test_parse_span_reads_bare_m_as_minutes_not_months():
     assert parse_span("1m") == 60.0
 
 
-@pytest.mark.parametrize("text", ["", "abc", "1x", "h", "-5m", "1.2.3h"])
+# Written out, not read from the command, so a unit it lost would be noticed.
+_FIXED_SPELLINGS = [
+    "us", "ms", "cs", "ds",
+    "s", "sec", "secs", "second", "seconds",
+    "m", "min", "mins", "minute", "minutes",
+    "h", "hr", "hrs", "hour", "hours",
+    "d", "day", "days", "w", "week", "weeks"]
+
+
+@pytest.mark.parametrize(
+    "unit", _FIXED_SPELLINGS + [unit for units in _UNIT_SPELLINGS.values() for unit in units])
+def test_a_unit_alone_is_one_of_that_unit(unit):
+    # Item 520: bin reads span=h as 1h. Equality alone would not see h turned
+    # into a plain float, which follows local midnight at 24h and more.
+    one = parse_span("1" + unit)
+    for typed in (unit, unit.upper(), unit.title(), " %s " % unit):
+        alone = parse_span(typed)
+        assert alone == one and type(alone) is type(one), (typed, alone, one)
+
+
+@pytest.mark.parametrize("text", [
+    "", " ", "   ", "-h", ".h", "+h", "h1", "h d", "1 h d", "h.", "\u00b5s", "-5m", "1.2.3h"])
+def test_parse_span_refuses_text_that_is_not_a_number_or_unit(text):
+    refused = _refusal(parse_span, text)
+    assert refused.startswith("Could not read span '"), refused
+    assert refused.endswith("for example 30s, 5m, 1h or 1d."), refused
+
+
+@pytest.mark.parametrize("text", ["abc", "x", "ns", "hh", "auto"])
+def test_parse_span_refuses_a_word_that_is_no_unit_and_lists_the_units(text):
+    refused = _refusal(parse_span, text)
+    assert refused.startswith("Unknown span unit '%s' in '%s'." % (text, text)), refused
+    assert "Supported units are us, ms," in refused, refused
+    assert refused.endswith("h, d, w, mon, q and y."), refused
+
+
+@pytest.mark.parametrize("start", ["", "1", "h", "1h"])
+def test_parse_span_reads_a_long_run_of_spaces_in_linear_time(start):
+    # A number, spaces and then no unit was tried at every split of the spaces:
+    # 2.6 s of CPU for 20,000 of them, four times that for twice as many.
+    spaces = " " * 40000
+    started = time.process_time()
+    assert _refusal(parse_span, start + spaces + "!").startswith("Could not read span '")
+    if start:
+        assert parse_span(spaces + start + spaces) == parse_span(start)
+    assert time.process_time() - started < 1.0
+
+
+@pytest.mark.parametrize("text", ["", "abc", "1x", "-5m", "1.2.3h"])
 def test_parse_span_rejects_unparseable_input(text):
     with pytest.raises(FillContinuousError):
         parse_span(text)
@@ -2369,7 +2417,7 @@ def test_a_marker_the_results_have_fits_what_splunkd_shows():
 
 @pytest.mark.parametrize("value", [
     "x" * 300, "1" + "x" * 300, "1" + "mon" * 100, "0" * 300 + "s",
-    "a\nb" * 100, "{x}", "9" * 400 + "s",
+    "a\nb" * 100, "{x}", "9" * 400 + "s", "abc" * 100, " " * 300, "\u00b5" * 300,
 ])
 def test_every_span_refusal_fits_what_splunkd_shows(value):
     text = _refusal(parse_span, value)
