@@ -577,8 +577,16 @@ them too.
 - **Spaces and empty values come back as they arrived.** From 1.1.31 a value keeps
   the spaces and tabs at its start and end, an empty string stays an empty string
   and an absent field stays absent. Earlier versions could trim those spaces,
-  and returned an empty string as an absent field. One thing is not kept: Splunk turns
-  a carriage return followed by a line feed, inside a value, into a line feed.
+  and returned an empty string as an absent field. From 1.1.46 a NUL character
+  (as in a decoded `%00`) is kept too: before, where Splunk runs the command on
+  Python 3.9, one stopped the search with `line contains NUL`. Two things are not
+  kept. Splunk turns a carriage return followed by a line feed, inside a value,
+  into a line feed. And Splunk cuts a multivalue field at a NUL: the value that
+  holds it and the values after it are lost, so a field whose first value holds
+  one comes back with no value. To keep them all, join the values before the
+  command with a character that is in none of them, and split them after it:
+  `| eval m=mvjoin(m, "|") | fillcontinuous span=1h by host | eval m=split(m, "|")`.
+  A field that was only an empty string comes back absent from that `split`.
 - **Group-by values that look alike are separate series.** `a`, ` a` and `a ` are
   three, and each filled row carries its own series' value exactly. An empty
   string and an absent value are two more: before 1.1.31 those two were one

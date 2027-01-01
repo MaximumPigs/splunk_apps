@@ -56,6 +56,7 @@ from fillcontinuous_core import (  # noqa: E402
     csv_line,
     field_names,
     fill,
+    hide_nuls,
     is_bare_file_name,
     is_realtime_sid,
     is_search_bound,
@@ -74,6 +75,7 @@ from fillcontinuous_core import (  # noqa: E402
     realtime_note,
     refused_options_message,
     restore_empty_values,
+    restore_nuls,
     search_bound,
     single_quoted_equals_args,
     split_field_token,
@@ -316,17 +318,24 @@ class FillContinuousCommand(EventingCommand):
         Overrides a private method of the SDK, whose csv reader gives '' for
         both. A second read of the text, with a mark in every "" cell, says
         which was which; see fillcontinuous_core for what splunkd sends.
+
+        Python's csv reader refuses a NUL before 3.11, so both reads see a
+        stand-in for it, and the records are given their NULs back.
         """
         read = super(FillContinuousCommand, self)._read_csv_records
-        text = ifile.read()
+        sent = ifile.read()
+        text = hide_nuls(sent)
         records = read(io.StringIO(text))
         marked_text = mark_empty_values(text)
         if marked_text is None:
-            for record in records:
-                yield restore_empty_values(record, None)
-            return
-        for record, marked in zip(records, read(io.StringIO(marked_text))):
-            yield restore_empty_values(record, marked)
+            restored = (restore_empty_values(record, None) for record in records)
+        else:
+            restored = (restore_empty_values(record, marked) for record, marked
+                        in zip(records, read(io.StringIO(marked_text))))
+        # Only a chunk that held a NUL pays for a second pass over its records.
+        if text != sent:
+            restored = map(restore_nuls, restored)
+        yield from restored
 
     def _option_names(self):
         """``(listed, unlisted)``: this command's options, then the SDK's own.

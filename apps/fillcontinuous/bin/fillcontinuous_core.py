@@ -928,6 +928,35 @@ def restore_empty_values(record, marked):
     return record
 
 
+# Stands in for NUL while the text is read: Python's csv module refuses a NUL
+# before 3.11. A lone surrogate cannot be in the text already: the SDK decodes
+# each chunk with errors="replace", which turns an encoded surrogate into U+FFFD.
+# One character for one, so a cell gets no nearer the reader's size limit.
+_NUL_STAND_IN = "\ud800"
+
+
+def hide_nuls(text):
+    """``text`` with a stand-in for each NUL: ``text`` itself when it has none."""
+    return text.replace("\0", _NUL_STAND_IN)
+
+
+def restore_nuls(record):
+    """``record`` read from hide_nuls' text, with NUL back where it stood.
+
+    In every name, value and member of a multivalue; None, an absent field,
+    stays. Called after restore_empty_values, which looks names up in a record
+    that still has the stand-in.
+    """
+    def restore(value):
+        if value is None:
+            return None
+        if isinstance(value, list):
+            return [restore(member) for member in value]
+        return value.replace(_NUL_STAND_IN, "\0")
+
+    return {restore(name): restore(value) for name, value in record.items()}
+
+
 def csv_line(values):
     """One CSV row, without its line end: None is no value, "" is quoted."""
     cells = []

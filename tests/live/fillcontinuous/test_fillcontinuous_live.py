@@ -2421,6 +2421,60 @@ def test_splunk_turns_a_carriage_return_and_line_feed_into_a_line_feed(search):
 
 
 # ---------------------------------------------------------------------------
+# NUL characters (#504). Splunk passes them to a command, and Python's csv
+# reader refuses one before 3.11. Shown by lengths and comparisons made in SPL,
+# so nothing on the way to the test can alter a value unseen.
+# ---------------------------------------------------------------------------
+
+def test_a_nul_in_a_value_and_in_a_group_by_value_comes_back(search):
+    base = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + 7200*(n-1), g=urldecode(\"g%%00h\"), u=urldecode(\"a%%00b\") "
+        "| fields - n " % T0
+    )
+    show = (
+        ' | eval epoch=_time, g_len=len(g), g_ok=if(g==urldecode("g%00h"), 1, 0), '
+        'u_len=len(u), u_ok=if(u==urldecode("a%00b"), 1, 0) '
+        '| table epoch g_len g_ok u_len u_ok'
+    )
+    as_sent = {"g_len": "3", "g_ok": "1", "u_len": "3", "u_ok": "1"}
+    without = {int(float(r.pop("epoch"))) - T0: r for r in search(base + show)}
+    assert without == {0: as_sent, 7200: as_sent}
+
+    rows = search(base + "| fillcontinuous span=1h by g" + show)
+    with_command = {int(float(r.pop("epoch"))) - T0: r for r in rows}
+    assert {0: with_command[0], 7200: with_command[7200]} == without, rows
+    # The filled row carries its series' value, the NUL in it.
+    assert with_command[3600] == {"g_len": "3", "g_ok": "1", "u_len": "1", "u_ok": "0"}, rows
+    assert len(rows) == 3, rows
+
+
+def test_splunk_cuts_a_multivalue_at_a_nul_and_the_readmes_way_keeps_it(search):
+    """What the README says is not kept, and its way round it."""
+    # m holds a NUL in its second value, k in its first; e is an empty string.
+    rows = (
+        '| makeresults | eval _time=%d, h="a", m=mvappend("q", urldecode("p%%00a"), "r"), '
+        'k=mvappend(urldecode("p%%00a"), "q"), e="" ' % T0
+    )
+    show = (
+        ' | eval m_count=coalesce(mvcount(m), 0), m_len=len(mvjoin(m, "/")), '
+        'k_count=coalesce(mvcount(k), 0), e_kind=case(isnull(e), "absent", e=="", "empty") '
+        '| table m_count m_len k_count e_kind'
+    )
+    sent = {"m_count": "3", "m_len": "7", "k_count": "2", "e_kind": "empty"}
+    fill_it = " | fillcontinuous span=1h by h"
+    assert search(rows + show) == [sent]
+    assert search(rows + fill_it + show) == [
+        {"m_count": "1", "m_len": "1", "k_count": "0", "e_kind": "empty"}]
+
+    way = (
+        ' | eval m=mvjoin(m, "|"), k=mvjoin(k, "|"), e=mvjoin(e, "|")' + fill_it
+        + ' | eval m=split(m, "|"), k=split(k, "|"), e=split(e, "|")'
+    )
+    assert search(rows + way + show) == [dict(sent, e_kind="absent")]
+
+
+# ---------------------------------------------------------------------------
 # A day typed in hours is bin's fixed grid, not local days (#454)
 # ---------------------------------------------------------------------------
 

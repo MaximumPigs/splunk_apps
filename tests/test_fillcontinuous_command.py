@@ -1533,10 +1533,12 @@ def test_the_wire_quotes_edge_spaces_and_empty_strings_and_nothing_for_absent(co
     ]
 
 
-def _run_search(tmp_path, bodies, *arguments, raw_args=None, sid="1"):
+def _run_search(tmp_path, bodies, *arguments, raw_args=None, sid="1", messages=False):
     """The real script, one getinfo then one execute chunk per body.
 
-    Returns the body of every reply chunk that has one.
+    Returns the body of every reply chunk that has one, and with ``messages``
+    those and the ``(level, text)`` messages of all reply chunks. A body given
+    as bytes is sent as it is.
     """
     import json
     import os
@@ -1547,7 +1549,8 @@ def _run_search(tmp_path, bodies, *arguments, raw_args=None, sid="1"):
 
     def chunk(metadata, body=""):
         metadata = json.dumps(metadata).encode()
-        body = body.encode("utf-8")
+        if isinstance(body, str):
+            body = body.encode("utf-8")
         return b"chunked 1.0,%d,%d\n" % (len(metadata), len(body)) + metadata + body
 
     sent = chunk({"action": "getinfo", "preview": False, "searchinfo": {
@@ -1564,15 +1567,18 @@ def _run_search(tmp_path, bodies, *arguments, raw_args=None, sid="1"):
     )
     assert b"Traceback" not in run.stderr, run.stderr.decode()
 
-    replies, rest = [], run.stdout
+    replies, said, rest = [], [], run.stdout
     while rest:
         header, rest = rest.split(b"\n", 1)
         metadata_length, body_length = (int(n) for n in header.split(b" ", 1)[1].split(b",")[1:])
         body = rest[metadata_length:metadata_length + body_length]
+        if metadata_length:
+            inspector = json.loads(rest[:metadata_length]).get("inspector", {})
+            said.extend(inspector.get("messages", []))
         rest = rest[metadata_length + body_length:]
         if body:
             replies.append(body.decode("utf-8"))
-    return replies
+    return (replies, said) if messages else replies
 
 
 _HEADER = '"_time",__mv__time,h,__mv_h,v,__mv_v\n'
@@ -1615,6 +1621,108 @@ def test_the_script_reads_a_multivalue_beside_an_empty_value(tmp_path):
     ], "span=1h", "by", "h")
     lines = "".join(replies).split("\r\n")
     assert lines[1:-1] == ['0,,"a\nb",$a$;$b$,v,']
+
+
+# ---------------------------------------------------------------------------
+# A NUL character in a row (#504). Python's csv reader refuses one before 3.11,
+# so on Python 3.9 one such value stopped the whole search.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sent,returned", [
+    ('0,,a,,x\0y,', '0,,a,,x\0y,'),
+    ('0,,a,,"x,\0""y",', '0,,a,,"x,\0""y",'),
+    ('0,,a,,\0,', '0,,a,,\0,'),
+    # A quoted cell that needs no quotes is written without them, as any other.
+    ('0,,a,,"\0",', '0,,a,,\0,'),
+    ('0,,a,,\0\0x\0,', '0,,a,,\0\0x\0,'),
+    ('0,," a\0 ",," \0 ",', '0,," a\0 ",," \0 ",'),
+    # Beside an empty string and an absent field, which are read a second time.
+    ('0,,"",,x\0y,', '0,,"",,x\0y,'),
+    ('0,,,,x\0y,', '0,,,,x\0y,'),
+    ('0,,x\0y,,"",', '0,,x\0y,,"",'),
+    # A multivalue field: both cells go back as they came.
+    ('0,,a,,"x\0\ny",$x\0$;$y$', '0,,a,,"x\0\ny",$x\0$;$y$'),
+], ids=["plain", "quoted", "only-a-nul", "quoted-only-a-nul", "several", "edge-spaces",
+        "beside-empty", "beside-absent", "beside-empty-value", "multivalue"])
+def test_the_script_gives_back_a_nul_in_a_value_as_it_came(tmp_path, sent, returned):
+    replies = _run_search(tmp_path, [_HEADER + sent + "\n"], "span=1h", "by", "h")
+    assert "".join(replies).split("\r\n")[1:-1] == [returned]
+
+
+def test_the_script_keeps_a_nul_an_empty_string_and_an_absent_field_of_one_row(tmp_path):
+    header = '"_time",__mv__time,h,__mv_h,v,__mv_v,empty,__mv_empty,absent,__mv_absent\n'
+    # The second row has a value in both, so neither column is empty throughout.
+    rows = ['0,,a,,x\0y,,"",,,', "3600,,a,,z,,p,,q,"]
+    replies = _run_search(
+        tmp_path, [header + "\n".join(rows) + "\n"], "span=1h", "by", "h")
+    assert "".join(replies).split("\r\n")[1:-1] == rows
+
+
+def test_the_script_keeps_a_nul_in_a_group_by_value_in_every_filled_row(tmp_path):
+    replies = _run_search(
+        tmp_path, [_HEADER + "0,,w\0b,,1,\n0,,w,,2,\n7200,,w\0b,,3,\n"],
+        "span=1h", "by", "h")
+    assert "".join(replies).split("\r\n")[1:-1] == [
+        "0,,w,,2,", "0,,w\0b,,1,",
+        "3600,,w,,0,", "3600,,w\0b,,0,",
+        "7200,,w,,0,", "7200,,w\0b,,3,",
+    ]
+
+
+def test_the_script_keeps_a_nul_in_a_field_name(tmp_path):
+    header = '"_time",__mv__time,h\0k,__mv_h\0k,v\0,__mv_v\0\n'
+    replies = _run_search(
+        tmp_path, [header + "0,,a,,1,\n7200,,a,,2,\n"], "span=1h", "by", "h\0k")
+    lines = "".join(replies).split("\r\n")
+    assert lines[:-1] == [
+        "_time,__mv__time,h\0k,__mv_h\0k,v\0,__mv_v\0",
+        "0,,a,,1,", "3600,,a,,0,", "7200,,a,,2,",
+    ]
+
+
+@pytest.mark.parametrize("first,second", [("x\0", "y"), ("x", "y\0")])
+def test_the_script_keeps_a_nul_in_only_one_of_two_input_chunks(tmp_path, first, second):
+    replies = _run_search(tmp_path, [
+        _HEADER + "0,,a,,%s,\n" % first,
+        _HEADER + "7200,,a,,%s,\n" % second,
+    ], "span=1h", "by", "h")
+    assert "".join(replies).split("\r\n")[1:-1] == [
+        "0,,a,,%s," % first, "3600,,a,,0,", "7200,,a,,%s," % second]
+
+
+def test_the_script_makes_no_nul_of_a_character_that_could_pass_for_one(tmp_path):
+    # Replacement and private-use characters, controls, the last code point, and
+    # the bytes of an encoded surrogate, which the SDK's decode turns into three
+    # U+FFFD: so the surrogate the reader uses in a NUL's place cannot arrive.
+    others = "\ufffd \ue000 \uf8ff \x01\x1a\x1f\x7f\x80 \U0010ffff \ufeff"
+    body = (_HEADER + "0,,a,,x\0y,\n0,,b,,%s,\n0,,c,,@,\n" % others).encode("utf-8")
+    replies = _run_search(
+        tmp_path, [body.replace(b"@", b"\xed\xa0\x80")], "span=1h", "by", "h")
+    assert "".join(replies).split("\r\n")[1:-1] == [
+        "0,,a,,x\0y,", "0,,b,,%s," % others, "0,,c,,\ufffd\ufffd\ufffd,"]
+
+
+def test_the_script_passes_through_a_time_that_holds_a_nul_with_the_warning(tmp_path):
+    replies, said = _run_search(
+        tmp_path, [_HEADER + "0\0,,a,,1,\n0,,a,,2,\n7200,,a,,3,\n"],
+        "span=1h", "by", "h", messages=True)
+    assert "".join(replies).split("\r\n")[1:-1] == [
+        "0,,a,,2,", "3600,,a,,0,", "7200,,a,,3,", "0\0,,a,,1,"]
+    assert [text for level, text in said if level == "WARN" and "no numeric _time" in text], said
+
+
+@pytest.mark.parametrize("value,passes", [("y", 0), ("y\0", 2)])
+def test_only_a_chunk_that_held_a_nul_gets_a_second_pass_over_its_records(
+        command, monkeypatch, value, passes):
+    # Ordinary results, which have none, are not made to pay for it.
+    seen = []
+    real = fillcontinuous.restore_nuls
+    monkeypatch.setattr(fillcontinuous, "restore_nuls",
+                        lambda record: seen.append(record) or real(record))
+    body = "h,v\r\na,x\r\nb,%s\r\n" % value
+    records = list(command._read_csv_records(io.StringIO(body)))
+    assert [record["v"] for record in records] == ["x", value]
+    assert len(seen) == passes
 
 
 # ---------------------------------------------------------------------------
