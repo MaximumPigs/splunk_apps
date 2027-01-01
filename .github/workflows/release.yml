@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: "App directory under apps/ to package and vet"
+        description: "App directory under apps/ to package and vet (a dry run: nothing is published)"
         required: true
         type: string
 
@@ -53,12 +53,17 @@ jobs:
             tag_version="${GITHUB_REF_NAME#${app}-v}"
           fi
           if [ ! -f "apps/${app}/default/app.conf" ]; then
-            echo "::error::No app at apps/${app} (resolved from '${GITHUB_REF_NAME:-$MANUAL_APP}')"
+            echo "::error::No app at apps/${app} (resolved from '${MANUAL_APP:-$GITHUB_REF_NAME}')"
             exit 1
           fi
           echo "name=${app}" >> "$GITHUB_OUTPUT"
           echo "tag_version=${tag_version}" >> "$GITHUB_OUTPUT"
-          echo "Releasing ${app} (tag version: ${tag_version:-n/a})"
+          # The event, as the publishing steps decide it.
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            echo "Releasing ${app} (tag version: ${tag_version:-n/a})"
+          else
+            echo "Dry run of ${app}: nothing will be published"
+          fi
 
       - name: Install dev dependencies
         run: |
@@ -145,9 +150,11 @@ jobs:
             AppInspect_response.html
           if-no-files-found: warn
 
+      # Only a pushed tag publishes. "Use workflow from" offers tags too, and a
+      # run started by hand on one packages the app typed in, not the tag's.
       - name: Build release notes
         id: notes
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           APP: ${{ steps.app.outputs.name }}
@@ -225,7 +232,7 @@ jobs:
           cat release_notes.md
 
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: ${{ steps.build.outputs.path }}

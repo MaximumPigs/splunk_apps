@@ -317,7 +317,16 @@ git push origin fillcontinuous-v1.0.0
 [`release.yml`](.github/workflows/release.yml) then runs the same byte-compile and
 unit tests as CI (on Python 3.13 only; CI has already run both versions on the
 tagged commit), builds the package, runs the AppInspect CLI, and publishes a GitHub release with the
-`.spl` attached. `workflow_dispatch` does the same for a dry run without tagging.
+`.spl` attached.
+
+A run started by hand (**Run workflow**, `workflow_dispatch`) is a dry run: it
+tests, builds and vets the app you type in, but writes no release notes and
+publishes nothing, whether you start it on a branch or a tag. It does not
+compare the app's version with a tag. **One exception:** GitHub runs the copy of
+`release.yml` held by the branch or tag you choose, and a tag on a commit from
+before this rule holds an older copy that does publish. The tags
+`fillcontinuous-v1.0.0`, `fillcontinuous-v1.1.0` and `fillcontinuous-v1.1.1` are
+such tags: do not start a run by hand on one of them.
 
 Two details exist because a monorepo breaks the usual assumptions:
 
