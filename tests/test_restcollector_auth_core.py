@@ -948,3 +948,13 @@ def test_an_accounts_own_template_is_refused_in_a_branch_the_samples_do_not_take
                                                                                  text, name):
     error = refused(**dict(TYPE_ACCOUNTS[kind], **{setting: text}))
     assert error.setting == setting and str(error) == "%s: %s" % (setting, REFUSALS[kind, name])
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_a_sign_in_token_under_a_dotted_key_is_found():
+    a = parsed(**login(token_attribute="auth.token"))
+    assert auth.extract_token(a, response(b'{"auth.token": "abc"}')) == "abc"
+    a = parsed(**login(token_attribute="d.auth.token"))
+    assert auth.extract_token(a, response(b'{"d": {"auth.token": "abc"}}')) == "abc"

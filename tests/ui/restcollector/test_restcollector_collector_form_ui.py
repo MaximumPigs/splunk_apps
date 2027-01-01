@@ -269,6 +269,21 @@ def test_the_headers_a_test_shows_sit_in_advanced_and_say_their_rule_beside_the_
     expect(page.locator("#rc-f-safe_headers-error")).to_have_text("")
 
 
+def test_the_help_says_a_key_with_a_dot_in_its_name_can_be_typed(open_view, shot):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "pagination_type").select_option("response_body")
+    help_of = '%s [data-field="%s"] .rc-help'
+    expect(page.locator(help_of % (ROOT, "data_field"))).to_contain_text(
+        "a key with a dot in its name can be typed as it is")
+    expect(page.locator(help_of % (ROOT, "response_attribute"))).to_contain_text(
+        "(for example meta.paging.next, or @odata.nextLink)")
+    _field(page, "response_attribute").fill("@odata.nextLink")
+    expect(page.locator("#rc-f-response_attribute-error")).to_have_text("")
+    _field(page, "response_attribute").scroll_into_view_if_needed()
+    shot(page, "collector-form-dotted-key")
+
+
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_a_verb_not_yet_chosen_shows_as_none_and_get_is_picked_first_time(
         web, sandbox, inputs, target, shot, page_log, theme):

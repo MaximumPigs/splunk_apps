@@ -93,6 +93,11 @@ data_field = <string>
 * The key, as a dotted path (for example data.items), that holds the records in a
 * JSON response. A number in the path picks a list element. Blank: the body itself is
 * the array of records, or the single record.
+* The path is read level by level; only when that finds nothing are keys with a dot in
+* their name tried, so such a key can be typed as it is (that search stops when one read
+* has tried 1024 keys). The same holds for response_attribute (response_body), total_record_field,
+* total_page_field, their discover_ copies, discover_data_field, discover_item_field
+* and the paths in state_update_expression.
 
 pagination_type = none | response_body | response_header | rfc5988 | offset_limit | page_size
 * How the next page is found. Default: none (one request per run).
@@ -107,13 +112,15 @@ pagination_type = none | response_body | response_header | rfc5988 | offset_limi
 
 response_attribute = <string>
 * response_body: the dotted path of the next-page value in the body (for example
-* meta.paging.next). response_header: the header name (for example X-Next-Page).
+* meta.paging.next, or @odata.nextLink, a key with a dot in its name; see data_field).
+* response_header: the header name (for example X-Next-Page).
 * Required for those two types.
 * A value that is a full https:// URL, or starts with / or ?, is followed as a URL, which
 * must be on the same host and port as collect_url. Any other value is sent as a parameter
-* named by next_parameter, or (when that is blank) after the last part of the path
-* (meta.paging.next sends next=<value>), replacing a parameter of that name in collect_url
-* and collect_params.
+* named by next_parameter, or (when that is blank) after the response_header name or the
+* last part of the response_body path
+* (meta.paging.next sends next=<value>, and @odata.nextLink sends nextLink=<value>),
+* replacing a parameter of that name in collect_url and collect_params.
 * A missing, null or empty value is the last page.
 
 next_parameter = <string>
@@ -122,6 +129,8 @@ next_parameter = <string>
 * reads it under another (returned as next, read as cursor: next_parameter = cursor).
 * Default: blank, which names the parameter after the last part of response_attribute
 * (meta.paging.next sends next=<value>; the header X-Next-Cursor sends X-Next-Cursor=<value>).
+* For response_body the last part is the text behind the last dot, also in a key with a
+* dot in its name (@odata.nextLink sends nextLink=<value>).
 * A value that is a URL is followed as a URL and next_parameter is not used.
 * A parameter of this name in collect_url and collect_params is replaced.
 * A name has at most 256 characters and no spaces or other whitespace, '=', '&' or
@@ -138,6 +147,7 @@ last_page_expression = <condition>
 * response_body only. A condition in the app's condition language, evaluated against the
 * response body (its top-level fields are the names): more == false, meta.next == null.
 * When true, the page is the last. Blank: the attribute alone decides. Up to 4096 characters.
+* Each dot goes one level down: a key with a dot in its name cannot be named here.
 
 next_relation = <string>
 * rfc5988 only. The Link relation to follow. Default: next.
@@ -250,7 +260,7 @@ state_tracking = <boolean>
 state_update_expression = <string>
 * Comma-separated key=path. For each record that was indexed, the key takes the
 * value at the dotted path in the record (for example cursor=data.next, or
-* items.0.id); _time is the event's time. A record without the path adds
+* items.0.id), read as data_field is; _time is the event's time. A record without the path adds
 * nothing. Values are text of up to 2048 characters or numbers, up to 24 keys.
 * Default: latestTime=_time (the end of the last run that collected anything).
 

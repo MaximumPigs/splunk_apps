@@ -455,6 +455,9 @@ class Pager(object):
         if p.type in ("response_body", "response_header") and p.next_parameter:
             return p.next_parameter
         if p.type == "response_body":
+            # The text behind the last dot, also when a key holds dots
+            # (@odata.nextLink sends nextLink=): the name comes from the setting
+            # alone, never from which keys a response happens to hold.
             return p.response_attribute.split(".")[-1]
         if p.type == "response_header":
             return p.response_attribute
@@ -502,7 +505,7 @@ class Pager(object):
             context = data if isinstance(data, dict) else {}
             if p.condition is not None and p.condition.evaluate(context) is True:
                 return self._last()
-            candidate = template.lookup(context, p.response_attribute.split("."))
+            candidate = template.lookup_path(context, p.response_attribute)
             return self._follow_value(request_url, self._value_text(candidate))
         if p.type == "response_header":
             found = header_value(headers, p.response_attribute)
@@ -578,7 +581,7 @@ class Pager(object):
         if record_count < p.record_limit:
             return self._last()
         body = data if isinstance(data, dict) else {}
-        total = _whole_number(template.lookup(body, p.total_record_field.split("."))) \
+        total = _whole_number(template.lookup_path(body, p.total_record_field)) \
             if p.total_record_field else None
         if p.type == "offset_limit":
             covered = self._position - p.starting_offset + p.record_limit
@@ -587,7 +590,7 @@ class Pager(object):
             done = self._position - p.starting_page + 1
             covered = done * p.record_limit
             step = 1
-            total_pages = _whole_number(template.lookup(body, p.total_page_field.split("."))) \
+            total_pages = _whole_number(template.lookup_path(body, p.total_page_field)) \
                 if p.total_page_field else None
             if total_pages is not None and done >= total_pages:
                 return self._last()

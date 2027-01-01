@@ -1079,3 +1079,18 @@ def test_a_character_set_that_cannot_decode_the_body_is_a_response_error(charset
     (KeyError("x"), "an unexpected error occurred (KeyError)")])
 def test_only_an_encoding_failure_is_described_as_a_character_that_cannot_be_sent(error, text):
     assert core.describe_error(error) == text
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_data_field_finds_records_under_a_dotted_key():
+    body = b'{"d": {"value.list": [{"id": 1}, {"id": 2}]}}'
+    assert core.extract_records(body, "application/json", "d.value.list") == ['{"id":1}', '{"id":2}']
+
+
+def test_a_data_field_in_neither_the_levels_nor_a_dotted_key_is_not_found():
+    with pytest.raises(core.ResponseError) as info:
+        core.extract_records(b'{"d.value": [1]}', "application/json", "d.items")
+    assert str(info.value) == ("data_field was not found in the response; check the setting against "
+                               "the response's structure")

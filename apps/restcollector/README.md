@@ -245,7 +245,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows (unless **Hide every value** is ticked) and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole request, its redirects and the answer included, is also cut off after 10 minutes. |
-| `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
+| `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. A key with a dot in its name can be typed as it is (see below the table). |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
 | `index` | blank | The index the events are written to. Blank: Splunk's default index. A name you cannot see only shows a warning on the collector form, because the index may exist on the indexers. |
@@ -255,7 +255,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `capture_response_headers` | `false` | `true` adds the response's headers to each JSON event under `response_headers`; every value is `********` except the always-shown headers and those in `safe_headers`. See "Results". |
 | `event_fields` | blank | A JSON array of `{"name": "...", "value": "..."}` objects, up to 50: a field added to each JSON event, its value a `${...}` template. A name is 1 to 128 letters, digits or `_`, starting with a letter. See "Results". |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
-| `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
+| `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`, or a key with a dot in its name such as `@odata.nextLink`; see below the table). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
 | `next_parameter` | blank | `response_body` and `response_header` only: the request parameter that carries a next-page value that is not a URL (`cursor`, for an API that returns `next` and reads `cursor`). Blank: named after the last part of `response_attribute`. See "Pagination". |
 | `page_limit` | `50` | The most pages one run collects, 0 to 1000; `0` means every page up to the ceiling of 1000. Every type except `none`. |
 | `last_page_expression` | blank | `response_body` only: a condition on the response body; when true the page is the last. |
@@ -293,6 +293,22 @@ of seconds from 1 to 300` points at the field to correct.
 | `discover_response_format` | `json` | `http_request`: `json`, `ndjson`, `xml` or `text`. |
 | `discover_pagination_type` and its companions `discover_response_attribute`, `discover_next_parameter`, `discover_page_limit`, `discover_last_page_expression`, `discover_next_relation`, `discover_current_relation`, `discover_offset_field`, `discover_starting_offset`, `discover_limit_field`, `discover_record_limit`, `discover_total_record_field`, `discover_page_field`, `discover_starting_page`, `discover_size_field`, `discover_total_page_field`, `discover_zero_based_index` and `discover_stop_on_empty_results` | `none` | `http_request`: pages of the discover response, with the same types, defaults and rules as the collect setting of the same name without the prefix (see "Pagination"). |
 | `remove_discover_fields` | blank | Comma-separated names (`*` matches any run of characters) of item fields that are not added to events. |
+
+**A key with a dot in its name.** These settings hold a path into a response or a record:
+`data_field`, `response_attribute` (with `response_body`), `total_record_field`,
+`total_page_field`, their `discover_` copies, `discover_data_field`,
+`discover_item_field`, the paths in `state_update_expression`, and an account's
+`token_attribute` and `refresh_token_field`. Each is read level by level first:
+`meta.paging.next` is `next` inside `paging` inside `meta`. Only when that finds
+nothing are keys that hold dots tried, at each level, the longest name first, so
+`@odata.nextLink` finds the key of that name and `meta.@odata.count` finds
+`@odata.count` inside `meta`. A value found level by level is used even when it is
+`null` and a key with the whole name is there too. The search for a key with a dot
+stops when one read has tried 1,024 keys (enough for every way of joining the parts
+of a path of up to 10 parts); the path then counts as not found. A name that starts
+or ends with a dot, or has two dots in a row, cannot be typed: the setting is
+refused when it is saved. Templates (`${...}`) and `last_page_expression` cannot
+name a key with a dot in it.
 
 Example `inputs.conf` stanza:
 
@@ -429,7 +445,9 @@ sent as `name=`.
 mean the same as `==` and `!=`) between a path and a literal or another path,
 joined with `and`, `or`, `not` and brackets. Literals are `true`, `false`,
 `null`, numbers and quoted strings. A path is dotted, a number picks a list
-element (`foo.0.bar`), a missing part is `null`. A bool is never a number;
+element (`foo.0.bar`), a missing part is `null`. Each dot of a path goes one level
+down, here and in a `${...}` placeholder: a key with a dot in its name cannot be
+named, unlike in the path settings (see "Settings"). A bool is never a number;
 a number or flag compared with a quoted string compares its JSON text
 (`false == 'false'`, `5 == '5'`); `null` equals only `null`; the ordering
 operators compare numbers with numbers and strings with strings, anything else
@@ -473,6 +491,12 @@ data_field = data
 pagination_type = response_body
 response_attribute = meta.paging.next
 last_page_expression = meta.paging.has_more == false
+
+[restcollector://users_by_odata_link]
+collect_url = https://api.example.com/v1/users
+data_field = value
+pagination_type = response_body
+response_attribute = @odata.nextLink
 
 [restcollector://orders_by_cursor_parameter]
 collect_url = https://api.example.com/v1/orders
@@ -522,7 +546,10 @@ This means an opaque cursor that itself starts with `/` or `?` cannot be used.
 Any other value is a cursor: it is sent as a URL-encoded parameter named by
 `next_parameter`, or, when that is blank, after the last part of
 `response_attribute` (`meta.paging.next` sends `next=<value>`; a header named
-`X-Next-Cursor` sends `X-Next-Cursor=<value>`). It replaces a parameter of that name
+`X-Next-Cursor` sends `X-Next-Cursor=<value>`). For `response_body` the last part
+is the text behind the last dot, also in a key with a dot in its name:
+`@odata.nextLink` sends `nextLink=<value>` for a value that is not a URL (set
+`next_parameter` for any other name). It replaces a parameter of that name
 in `collect_url` and `collect_params`, so a name that `collect_params` uses for
 something else (an API key, say) is overwritten on the next page. Many APIs return
 a cursor under one name and read it under another: with `response_attribute = next`
@@ -682,8 +709,9 @@ The KV store has to be running where the input runs: a heavy forwarder with the 
 cannot use state tracking, and each run says so in `restcollector.log` and collects nothing.
 
 **What is kept.** `state_update_expression` is comma-separated `key=path`. For each record that was
-indexed, the key takes the value at the dotted path into the record, with the path rules of the
-template language: a number picks a list element (`items.0.id`), a missing part is empty. The
+indexed, the key takes the value at the dotted path into the record, read as the path settings are
+(see "Settings"): a number picks a list element (`items.0.id`), and a key with a dot in its name
+(`@odata.etag`) can be typed as it is. The
 record is what is indexed, so a discovered item's fields count (a discovered item without a plain
 `id` is known by its whole text, or by a hash of it when that is over 512 characters). The path `_time` is the event's
 time, which today is the end of the run for every event (see "Results"); a record field that is
@@ -1981,6 +2009,7 @@ the setting that moves a limit; a limit with none is fixed.
 | A `Retry-After` wait | 20 seconds | `honor_retry_after` (on or off) | "Retries" |
 | A test run | 3 items, 2 pages, 20 records, 25 seconds | none | "Test run" |
 | Saved state | 24 keys, 2,048 characters a value, 64 KB a record | none | "Saved state" |
+| Search for a key with a dot in its name | 1,024 keys tried in one read | none | "Settings" |
 | A placeholder in a template | 4,096 characters; 256 placeholders in a setting | none | "Templates and conditions" |
 | What one filter produces | 65,536 characters | none | "Templates and conditions" |
 | A URL | 8192 characters | none | "Settings" |

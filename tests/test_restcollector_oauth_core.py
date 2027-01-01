@@ -562,3 +562,12 @@ def test_the_readme_and_the_conf_spec_describe_both_methods():
     exc = core.HTTPStatusError(401, [], b'{"error":"invalid_client"}')
     for method in ("post", "basic"):
         assert auth.oauth_refusal(exc, "idp", False, method) in readme
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_oauth_tokens_under_a_dotted_key_are_found():
+    account = parsed(token_attribute="auth.access_token", refresh_token_field="auth.refresh_token")
+    reply = answer({"auth.access_token": "AT-9", "auth.refresh_token": "RT-9"})
+    assert auth.parse_oauth_answer(account, reply) == ("AT-9", "RT-9")

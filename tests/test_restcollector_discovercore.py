@@ -498,3 +498,14 @@ def test_lines_are_split_at_line_breaks_only():
         {"id": "a\u2028b"}, {"id": "c\u0085d"}, {"id": "e"}]
     assert discover.parse_response("a\u2028b\rc\x0cd\n".encode("utf-8"), "", "text") == [
         "a\u2028b", "c\x0cd"]
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_discover_reads_records_and_items_under_a_dotted_key():
+    result = {"odata.value": [{"log.file": "a.log"}, {"log": {"file": "b.log"}}]}
+    found = parse({"discover_type": "json_response", "discover_result": json.dumps(result),
+                   "discover_data_field": "odata.value", "discover_item_field": "log.file"},
+                  base={"collect_url": "https://api.example.test/${id}"})
+    assert found.items == ["a.log", "b.log"]

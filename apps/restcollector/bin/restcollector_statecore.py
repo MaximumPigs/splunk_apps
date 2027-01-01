@@ -268,7 +268,7 @@ class Observer(object):
             if path == TIME_PATH:
                 value = event_time
             else:
-                value = template.lookup(record, path.split(".")) if record is not None else None
+                value = template.lookup_path(record, path) if record is not None else None
             if value is None:
                 continue  # the record has no such value: nothing to remember
             if not valid_value(value):

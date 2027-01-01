@@ -68,7 +68,7 @@
  [
   "data_field",
   "Records field (data_field)",
-  "The key, as a dotted path (for example data.items), that holds the records. Blank: the body itself is the array or the single record.",
+  "The key, as a dotted path (for example data.items), that holds the records; a key with a dot in its name can be typed as it is. Blank: the body itself is the array or the single record.",
   false
  ],
  [
@@ -80,7 +80,7 @@
  [
   "response_attribute",
   "Next-page attribute (response_attribute)",
-  "response_body: the dotted path in the body (for example meta.paging.next); response_header: the header name (for example X-Next-Page). A full https:// URL is followed (same host as collect_url only); anything else is sent as a parameter named by next_parameter, or after the last part when that is blank. Required for those two types.",
+  "response_body: the dotted path in the body (for example meta.paging.next, or @odata.nextLink); response_header: the header name (for example X-Next-Page). A full https:// URL is followed (same host as collect_url only); anything else is sent as a parameter named by next_parameter, or after the last part when that is blank. Required for those two types.",
   false
  ],
  [
@@ -278,7 +278,7 @@
  [
   "discover_data_field",
   "Items field (discover_data_field)",
-  "json_response and http_request: the dotted path of the items in the result or response. Blank: the value itself is the array (or the single item). Must be blank for ndjson and text.",
+  "json_response and http_request: the dotted path of the items in the result or response; a key with a dot in its name can be typed as it is. Blank: the value itself is the array (or the single item). Must be blank for ndjson and text.",
   false
  ],
  [
@@ -344,7 +344,7 @@
  [
   "discover_response_attribute",
   "Discover next-page attribute (discover_response_attribute)",
-  "For the discover request. response_body: the dotted path in the body (for example meta.paging.next); response_header: the header name (for example X-Next-Page). A full https:// URL is followed (same host as discover_url only); anything else is sent as a parameter named by discover_next_parameter, or after the last part when that is blank. Required for those two types.",
+  "For the discover request. response_body: the dotted path in the body (for example meta.paging.next, or @odata.nextLink); response_header: the header name (for example X-Next-Page). A full https:// URL is followed (same host as discover_url only); anything else is sent as a parameter named by discover_next_parameter, or after the last part when that is blank. Required for those two types.",
   false
  ],
  [

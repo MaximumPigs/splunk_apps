@@ -642,3 +642,53 @@ def test_the_time_limit_message_holds_no_url_or_cursor():
     step = p.advance(FIRST, {"u": "https://api.example.test/secret-path?token=s3cr3t"}, [], 1)
     for secret in ("secret-path", "s3cr3t", "example.test", "token"):
         assert secret not in step.reason
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+ODATA = "@odata.nextLink"
+
+
+def test_a_dotted_key_holds_the_next_link():
+    step = body_pager(response_attribute=ODATA).advance(
+        FIRST, {ODATA: "https://%s/v1/records?$skiptoken=1" % HOST_SECRET}, [], 1)
+    assert step == pg.PageRequest("https://%s/v1/records?$skiptoken=1" % HOST_SECRET, [])
+
+
+@pytest.mark.parametrize("data", [{}, {ODATA: None}, {ODATA: ""}, [{ODATA: "/x"}], None])
+def test_without_the_dotted_key_the_page_is_the_last(data):
+    assert body_pager(response_attribute=ODATA).advance(FIRST, data, [], 1) == pg.Stop("last page reached", False)
+
+
+@pytest.mark.parametrize("value", [True, ["x"], {"a": 1}, 1.5, "\ud800"])
+def test_a_bad_value_under_a_dotted_key_fails_the_run(value):
+    with pytest.raises(pg.PageRefused):
+        body_pager(response_attribute=ODATA).advance(FIRST, {ODATA: value}, [], 1)
+
+
+@pytest.mark.parametrize("target", ["https://elsewhere.example.test/next?k=sk-123",
+                                    "http://%s/next?k=sk-123" % HOST_SECRET])
+def test_a_next_link_under_a_dotted_key_is_checked_like_any_other(target):
+    with pytest.raises(pg.PageRefused) as info:
+        body_pager(response_attribute=ODATA).advance(FIRST, {ODATA: target}, [], 1)
+    assert "next-page URL was refused" in str(info.value) and "sk-123" not in str(info.value)
+
+
+def test_a_cursor_under_a_dotted_key_is_named_after_the_last_part_or_next_parameter():
+    found = {"page.next": "c2"}
+    assert body_pager(response_attribute="page.next").advance(FIRST, found, [], 1) \
+        == pg.PageRequest(None, [("next", "c2")])
+    assert body_pager(response_attribute="page.next", next_parameter="cursor").advance(FIRST, found, [], 1) \
+        == pg.PageRequest(None, [("cursor", "c2")])
+    assert body_pager(response_attribute=ODATA).advance(FIRST, {ODATA: "c2"}, [], 1) \
+        == pg.PageRequest(None, [("nextLink", "c2")])
+
+
+def test_a_dotted_key_holds_the_total_record_count():
+    p = pager(pagination_type="offset_limit", record_limit="5", total_record_field="meta.@odata.count")
+    assert p.advance(FIRST, {"meta": {"@odata.count": 5}}, [], 5) == pg.Stop("last page reached", False)
+
+
+def test_a_dotted_key_holds_the_total_page_count():
+    p = pager(pagination_type="page_size", record_limit="5", total_page_field="page.total")
+    assert p.advance(FIRST, {"page.total": 1}, [], 5) == pg.Stop("last page reached", False)

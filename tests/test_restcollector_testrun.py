@@ -1100,3 +1100,46 @@ def test_the_notes_and_the_cut_short_list_name_a_discovered_item_by_number_alone
     assert [e["response"]["status"] for e in result["exchanges"]] == [200, 200, 200]
     assert result["range"] == off["range"] and result["range"]["latest"] == NOW
     assert all(isinstance(e["response"]["elapsed_ms"], int) for e in result["exchanges"])
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_a_test_run_follows_a_dotted_key_to_the_next_page(env):
+    link = "https://%s/v1/items?$skiptoken=1" % HOST
+    transport = Transport(Reply(json.dumps({"value": [1], "@odata.nextLink": link}).encode()),
+                          Reply(b'{"value": [2]}'))
+    result = go(transport, {"data_field": "value", "pagination_type": "response_body",
+                            "response_attribute": "@odata.nextLink"})
+    assert result["ok"] is True and result["records_total"] == 2
+    assert [e["page"] for e in result["exchanges"]] == [1, 2]
+    assert len(transport.requests) == 2
+
+
+def test_a_token_under_a_dotted_key_is_masked_when_the_api_echoes_it(env):
+    token = "tok-Zq81xYv"
+    transport = Transport(Reply(json.dumps({"auth.token": token}).encode()),
+                          Reply(json.dumps([{"seen": token, "note": "you sent " + token}]).encode()))
+    account = dict(LOGGED, token_attribute="auth.token")
+    result = go(transport, secrets={"password": "p4ss-w0rd/9z"}, account=account)
+    assert result["ok"] is True, result["message"]
+    assert result["records_total"] == 1 and MASK in result["records"][0]["text"]
+    assert token not in json.dumps(result)
+
+
+def test_oauth_tokens_under_a_dotted_key_are_masked_when_the_api_echoes_them(env):
+    access, rotated, written = "access-0001-zz", "rotated-refresh-BBBB2222", []
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "token_attribute": "auth.access", "refresh_token_field": "auth.renewal",
+               "rotate_refresh_token": "true"}
+    transport = Transport(
+        Reply(json.dumps({"auth.access": access, "auth.renewal": rotated}).encode()),
+        Reply(json.dumps([{"seen": access, "note": "you sent %s and %s" % (access, rotated)}]).encode()))
+    result = go(transport, secrets={"client_secret": "client-secret-Q7x9", "refresh_token": "stored-refresh-AAAA1111"},
+                account=account, write_secret=lambda name, value: written.append((name, value)))
+    assert result["ok"] is True, result["message"]
+    assert dict(transport.requests[1][0].header_items())["Authorization"] == "Bearer " + access
+    assert written == [("refresh_token", rotated)]
+    assert result["records_total"] == 1 and MASK in result["records"][0]["text"]
+    dump = json.dumps(result)
+    assert access not in dump and rotated not in dump

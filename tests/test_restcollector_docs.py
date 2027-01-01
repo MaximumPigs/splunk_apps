@@ -123,6 +123,7 @@ def expected_limits():
         "Saved state": ["%d keys" % statecore.MAX_KEYS,
                         "%s characters a value" % number(statecore.MAX_VALUE_CHARS),
                         "%d KB a record" % (statecore.MAX_RECORD_BYTES // 1024)],
+        "Search for a key with a dot in its name": ["%s keys tried in one read" % number(templatecore.MAX_PATH_TRIES)],
         "A placeholder in a template": [number(templatecore.MAX_PLACEHOLDER_LENGTH) + " characters",
                                         "%d placeholders" % templatecore.MAX_PLACEHOLDERS],
         "What one filter produces": ["%s characters" % number(templatecore.MAX_RENDERED_LENGTH)],
@@ -529,3 +530,17 @@ def test_the_readme_says_how_a_private_key_block_is_hidden():
     url = "https://h.example/p?k=" + urllib.parse.quote_plus(block())
     assert testruncore.mask_url(url, nothing) == url
     assert testruncore.hide_text(block(), nothing, "text/plain") == mask
+
+
+def test_a_key_with_a_dot_in_its_name_is_explained_where_it_is_typed():
+    settings = section("Settings")
+    assert "`@odata.nextLink`" in settings and "`meta.@odata.count`" in settings
+    assert "cannot name a key with a dot" in " ".join(settings.split())
+    assert "response_attribute = @odata.nextLink" in section("Pagination")
+    assert "`nextLink=<value>`" in section("Pagination")
+    assert "a key with a dot in its name cannot be named" in " ".join(section("Templates and conditions").split())
+    assert "@odata.nextLink" in (APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8")
+    for setting in ("response_attribute", "discover_response_attribute"):
+        assert "@odata.nextLink" in schema.setting(setting)["help"]
+    for setting in ("data_field", "discover_data_field"):
+        assert "a key with a dot in its name" in schema.setting(setting)["help"]

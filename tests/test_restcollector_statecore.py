@@ -778,3 +778,12 @@ def test_a_collector_info_of_the_wrong_shape_is_a_403_or_400_never_a_crash():
     status, _ = post(gateway, {"action": "set", "collector": "orders", "state": {}})
     assert status == 403
     assert get(gateway)["can_edit"] is False and get(gateway)["tracking"] is False
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_state_reads_a_value_under_a_dotted_key():
+    observer = observe([{"@odata.etag": "e1", "meta": {"x.y": 7}}],
+                       state_update_expression="e=@odata.etag,n=meta.x.y,none=meta.z")
+    assert observer.flushed == {"e": "e1", "n": 7}

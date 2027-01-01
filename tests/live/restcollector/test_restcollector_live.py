@@ -409,6 +409,19 @@ def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collecto
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
 
 
+def test_a_next_link_under_a_key_with_a_dot_in_its_name_is_followed(collector, collector_log, events,
+                                                                  mock_url):
+    """OData's `@odata.nextLink`: /echo sends the parameter of that name back under `query`, so the
+    first answer links to a second and the second, without the key, is the last."""
+    url = "%s/echo?%s" % (mock_url, encode(**{"id": 1, "@odata.nextLink": "/echo?id=2"}))
+    c = collector(collect_url=url, data_field="query", pagination_type="response_body",
+                  response_attribute="query.@odata.nextLink")
+    summary, lines = run_summary(collector_log, c)
+    assert "2 records, 2 pages" in summary, lines
+    assert indexed_ids(events, c, 2) == [1, 2]
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line], lines
+
+
 # ---------------------------------------------------------- authentication
 
 def read_all_logs(search):

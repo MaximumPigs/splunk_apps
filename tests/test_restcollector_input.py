@@ -2286,3 +2286,35 @@ def test_a_cut_off_list_of_items_is_asked_for_again_not_collected_in_part(env):
     assert [request.full_url.rsplit("/", 1)[1] for request, _ in transport.requests] == [
         "items", "items", "alpha", "bravo"]
     assert "the discover_url request lost its connection; retry 1 of 5" in log_text(env)
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def odata_page(ids, **more):
+    return Reply(json.dumps(dict({"value": ids}, **more)).encode())
+
+
+@pytest.mark.parametrize("last", [{}, {"@odata.nextLink": None}, {"@odata.nextLink": ""}],
+                         ids=["without the key", "null", "empty"])
+def test_three_odata_pages_linked_by_a_dotted_key_are_each_collected_once(env, last):
+    links = ["https://%s/v1/items?$skiptoken=%d" % (HOST, n) for n in (1, 2)]
+    transport = Transport(odata_page([1], **{"@odata.nextLink": links[0]}),
+                          odata_page([2], **{"@odata.nextLink": links[1]}), odata_page([3], **last))
+    ok, writer = paged(env, transport, {"data_field": "value", "response_attribute": "@odata.nextLink"})
+    assert ok
+    assert [e.data for e in writer.events] == ["1", "2", "3"]
+    assert [r[0].full_url for r in transport.requests] == [API] + links
+    text = env["log"].read_text(encoding="utf-8")
+    assert "3 records, 3 pages" in text and "WARNING" not in text and "ERROR" not in text
+
+
+@pytest.mark.parametrize("link", ["https://elsewhere.example.test/next?k=sk-123",
+                                  "http://%s/next?k=sk-123" % HOST], ids=["another host", "not https"])
+def test_a_refused_next_link_under_a_dotted_key_fails_the_run_without_naming_it(env, link):
+    transport = Transport(odata_page([1], **{"@odata.nextLink": link}))
+    ok, writer = paged(env, transport, {"data_field": "value", "response_attribute": "@odata.nextLink"})
+    assert not ok
+    assert [e.data for e in writer.events] == ["1"] and len(transport.requests) == 1
+    text = env["log"].read_text(encoding="utf-8")
+    assert "next-page URL was refused" in text and "sk-123" not in text

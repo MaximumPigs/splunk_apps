@@ -31,7 +31,8 @@ Rules that run through the module:
 * Every bound is explicit: a placeholder is at most 4096 characters, 32 levels
   deep and 256 nodes, a text at most 256 placeholders. Parsing and evaluating
   are linear in the text, and nesting is counted so a hostile ``((((`` is a
-  ``TemplateError``, never a ``RecursionError``.
+  ``TemplateError``, never a ``RecursionError``. The search a path setting makes
+  for a key with a dot in its name stops at 1024 keys (``read_path``).
 * A secret, ``${token}`` or ``${password}`` that goes through ``urlencode``, ``base64`` or ``json``
   has each output reported to the context's secret resolver (``encoded``), when it has one, so a run
   can mask the encoded text.
@@ -62,6 +63,13 @@ MAX_EPOCH = 253402300799
 # a chain of them would otherwise grow without bound (200 of them on one
 # character exhaust memory); 65536 is the longest setting, the body.
 MAX_RENDERED_LENGTH = 65536
+# Where read_path's search for keys that hold dots stops: the keys one read has
+# asked for, which is enough for every way of joining up to 10 parts into names.
+# The response chooses which keys exist, so without a limit each further part
+# doubles the work. Reading level by level costs one key a part and is not cut.
+MAX_PATH_TRIES = 1024
+# What read_path returns when the path leads nowhere: None is a value it finds.
+MISSING = object()
 
 FILTERS = ("urlencode", "base64", "json", "epoch", "epoch_ms", "iso8601", "strftime", "default")
 # The filters that take one quoted argument.
@@ -168,9 +176,70 @@ def ordered(left, right, op):
     return left >= right
 
 
+def _step(value, name):
+    """The member ``name`` of a dict or the element of a list at that position,
+    else ``MISSING``."""
+    if isinstance(value, dict):
+        return value.get(name, MISSING)
+    if isinstance(value, list) and name.isascii() and name.isdigit() and int(name) < len(value):
+        return value[int(name)]
+    return MISSING
+
+
+def read_path(value, path):
+    """The value a dotted path *setting* names in a response, or ``MISSING``.
+
+    Read level by level first, each dot one level down. Only when that leads
+    nowhere are keys that hold dots themselves tried (``@odata.nextLink``), at
+    each level, the longest name first, going back from a choice that leads
+    nowhere. Templates and conditions do not read this way (``lookup``): a
+    condition that is true today, ``a.b == null``, would turn false.
+    """
+    parts = path.split(".")
+    # levels[n]: the value n parts down, read level by level.
+    levels = [value]
+    for part in parts:
+        found = _step(levels[-1], part)
+        if found is MISSING:
+            break
+        levels.append(found)
+    else:
+        return levels[-1]
+    tries = len(levels)  # what the loop above asked for
+    # Each entry: a value, the parts already used to reach it, and how many of the
+    # next ones to join into one name. The last is tried first; no recursion,
+    # as a path may have hundreds of parts.
+    stack = [(value, 0, len(parts))]
+    while stack:
+        value, used, size = stack.pop()
+        if size > 1:
+            stack.append((value, used, size - 1))
+        if size == 1 and used < len(levels) and value is levels[used]:
+            # Asked for already, on the way down.
+            found = levels[used + 1] if used + 1 < len(levels) else MISSING
+        elif tries < MAX_PATH_TRIES:
+            tries += 1
+            found = _step(value, ".".join(parts[used:used + size]))
+        else:
+            return MISSING
+        if found is MISSING:
+            continue
+        if used + size == len(parts):
+            return found
+        stack.append((found, used + size, len(parts) - used - size))
+    return MISSING
+
+
+def lookup_path(value, path):
+    """``read_path``, with ``None`` for a path that leads nowhere."""
+    found = read_path(value, path)
+    return None if found is MISSING else found
+
+
 def lookup(value, segments):
-    """Follow a dotted path through dicts and lists only; anything missing is
-    ``None``. A number picks a list element."""
+    """A path of the template and condition language: through dicts and lists
+    only, one level for each part; anything missing is ``None``. A number picks
+    a list element."""
     for segment in segments:
         if isinstance(value, dict):
             value = value.get(segment)

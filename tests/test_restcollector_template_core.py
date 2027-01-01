@@ -682,3 +682,91 @@ def test_a_secret_without_a_name_is_refused_in_a_template_condition():
     with pytest.raises(t.TemplateError) as info:
         t.parse_template("${if secret == 'a' then 'x'}")
     assert "${secret:<name>}" in info.value.reason
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+@pytest.mark.parametrize("value, path, wanted", [
+    ({"@odata.nextLink": "u"}, "@odata.nextLink", "u"),
+    ({"meta": {"@odata.count": 3}}, "meta.@odata.count", 3),
+    ({"r.s": [{"x.y": 1}]}, "r.s.0.x.y", 1),
+    ([{"a.b": 1}], "0.a.b", 1),
+    ({"a.b.c": 1}, "a.b.c", 1),
+    # A choice that leads nowhere is left and the next one tried.
+    ({"a.b": {}, "a": {"b.c": 1}}, "a.b.c", 1),
+    # The longest name first.
+    ({"a.b": {"c": 1}, "a": {"b.c": 2}}, "a.b.c", 1),
+    ({"@odata": None, "@odata.nextLink": "u"}, "@odata.nextLink", "u"),
+    ({"a.b": None}, "a.b", None),
+    # Read level by level, a value is used even when a key with the whole name is there too.
+    ({"a": {"b": 1}, "a.b": 2}, "a.b", 1),
+    ({"a": {"b": None}, "a.b": 2}, "a.b", None),
+    ({"a": [5], "a.0": 6}, "a.0", 5),
+])
+def test_read_path_finds_a_value_level_by_level_and_then_under_a_dotted_key(value, path, wanted):
+    assert t.read_path(value, path) == wanted
+    assert t.lookup_path(value, path) == wanted
+
+
+@pytest.mark.parametrize("value, path", [
+    ([1, 2], "a.b"), ("a.b", "a.b"), (5, "a.b"), (None, "a.b"), (None, "a"),
+    ({"a.b": 1}, "a.c"), ({"a.b": 1}, "a"), ({"a.b": 1}, "a.b.c"),
+    # A position is one part: no joined name picks a list element.
+    ([1, 2], "0.1"), ({"a": ["x", "y"]}, "a.1.0"), ({"a": [1]}, "a.5.b"),
+    ({"a": [1]}, "a." + "9" * 4000), ({"a": [1]}, "a.-1"), ({"a": [1]}, "a.\u0661"),
+    ({}, "a\ud800.b"),
+])
+def test_read_path_says_when_a_dotted_key_and_the_levels_give_nothing(value, path):
+    assert t.read_path(value, path) is t.MISSING
+    assert t.lookup_path(value, path) is None
+
+
+class _Counted(dict):
+    """A dict that counts the keys a read asks it for."""
+
+    asked = []
+
+    def get(self, key, default=None):
+        _Counted.asked.append(key)
+        return dict.get(self, key, default)
+
+
+def _every_split(count):
+    """A tree where every way of joining ``count`` parts into names leads somewhere, and only the
+    way that keeps the parts apart, except for the last two, reaches a value: a full search."""
+    parts = ["p%d" % n for n in range(count)]
+
+    def build(start, apart):
+        node = _Counted()
+        for size in range(1, count - start):
+            node[".".join(parts[start:start + size])] = build(start + size, apart and size == 1)
+        if apart and start == count - 2:
+            node[".".join(parts[start:])] = "found"
+        return node
+
+    return build(0, True), ".".join(parts)
+
+
+def test_read_path_asks_for_at_most_1024_dotted_key_candidates():
+    assert t.MAX_PATH_TRIES == 1024
+    tree, path = _every_split(10)  # 1023 names in all: the whole search fits
+    _Counted.asked = []
+    assert t.read_path(tree, path) == "found"
+    assert 900 < len(_Counted.asked) <= t.MAX_PATH_TRIES
+    tree, path = _every_split(11)  # 2047: cut off before the value is reached
+    _Counted.asked = []
+    assert t.read_path(tree, path) is t.MISSING
+    assert len(_Counted.asked) == t.MAX_PATH_TRIES
+
+
+def test_a_dotted_key_found_early_is_found_whatever_the_size_of_the_tree():
+    tree, path = _every_split(11)
+    tree[path] = "whole"
+    assert t.read_path(tree, path) == "whole"
+
+
+def test_templates_and_conditions_do_not_see_a_dotted_key():
+    assert t.lookup({"a.b": 1}, ("a", "b")) is None
+    assert render("x=${data.a.b}", {"data": {"a.b": 1}}) == "x="
+    assert t.parse_condition("a.b == null").evaluate({"a.b": 1}) is True

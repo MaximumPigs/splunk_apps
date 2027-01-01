@@ -180,7 +180,7 @@ def _unusable(item):
 
 def usable_item(record, item_field):
     """The item a discovered record gives, or ``None``."""
-    item = template.lookup(record, item_field.split(".")) if item_field else record
+    item = template.lookup_path(record, item_field) if item_field else record
     return None if _unusable(item) else item
 
 
