@@ -1122,11 +1122,12 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    rule for the headers it indexes (see "Results"). With **Hide every value**, `safe_headers` shows
    nothing more in a test run.
 3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
-   ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
-   `authorization` (a `-` reads as `_`, and so do one or more spaces or tabs between the two words of
-   `api_key`, as in `API key`) is `********`, however deeply it is nested, so
-   `access_token`, `client_secret` and `next_token` are hidden too, also in JSON that a URL or a form
-   holds as a parameter (see "JSON in a parameter" below). In text that is neither JSON nor a
+   ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`,
+   `authorization`, `private_key` or `privatekey` (a `-` reads as `_`, and so do one or more spaces or
+   tabs between the two words of `api_key` or `private_key`, as in `API key`) is `********`, however
+   deeply it is nested, so `access_token`, `client_secret`, `next_token` and `privateKey` are hidden
+   too, also in JSON that a URL or a form holds as a parameter (see "JSON in a parameter" below). So
+   is `private_key_id`, though it only says which key it is. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
    space; a value in quotes, to its closing quote, or further when text is glued to that quote, see below); a
@@ -1138,16 +1139,27 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    (`<wsse:User wsse:Password="abc"/>` is shown as `<wsse:User wsse:Password="********"/>`);
    `xmlns:token="urn:x"`, which names a namespace, is shown.
 
-   A name with a space, as APIs give for display (`API key`), is hidden as `api_key` is: as a JSON
-   field, in a name and value pair or a `name: value` pair, and as a form field or a link's parameter
-   (`?API+key=abc`, `?API%20key=abc`), also inside a longer name such as a JSON field `API key id`. A
-   name in no quotes in plain text takes in a space only between those two words: `RapidAPI key: abc`
-   is hidden, `API key id: abc` is shown. A line break between the two words does not count, and
-   `Access key` and `Private key` are not on the list. Words after such a name cannot be told from a
-   value, so in a sample record or a request body `see the docs for the API key: it is on page 2` is
+   A name with a space, as APIs give for display (`API key`, `Private key`), is hidden as `api_key`
+   and `private_key` are: as a JSON field, in a name and value pair or a `name: value` pair, and as a
+   form field or a link's parameter (`?API+key=abc`, `?API%20key=abc`), also inside a longer name such
+   as a JSON field `API key id`. A name in no quotes in plain text takes in a space only between the
+   two words of the listed name: `RapidAPI key: abc` is hidden, `API key id: abc` is shown. A line
+   break between the two words does not count, and `Access key` is not on the list. Words after such
+   a name cannot be told from a value, so in a sample record or a request body `see the docs for the API key: it is on page 2` is
    shown as `see the docs for the API key: ********`. There, too, the tag `<api key="abc"/>` reads as
    `api key=`, so its value is hidden. A name in no quotes with a space does not begin another field
    (see the list below): `password: abc, API key: def` is shown as `password: ********`.
+
+   In text that is neither JSON nor a form, and in text a JSON string holds, a name also counts as
+   Markdown writes it, with a backslash before its `_` or `-`: `private\_key: abc` is shown as
+   `private\_key: ********`.
+
+   A private key in PEM form is several lines. Under a listed name it is hidden whole where the lines
+   are one value: a JSON string, an XML element, the value of a name and value pair, or text in quotes.
+   Not in plain text without quotes: of `private_key=-----BEGIN PRIVATE KEY-----` only `-----BEGIN` is
+   hidden, and of `private_key: -----BEGIN PRIVATE KEY-----` only that first line, so the key's lines
+   are shown, as is a key with no listed name before it. Tick **Hide every value** for an API that
+   answers like that.
 
    A list or an object behind such a name is hidden whole, also as Python, JavaScript or Java writes one:
    `{'token': {'a': b'x', 'b': 'y'}, 'user': 'bob'}` is shown as `{'token': ********, 'user': 'bob'}`,

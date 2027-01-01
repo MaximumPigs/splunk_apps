@@ -415,14 +415,15 @@ def test_the_readme_says_what_hiding_every_value_still_shows():
 
 def test_the_readme_says_a_name_written_with_a_space_is_hidden_and_what_stays_shown():
     text = " ".join(README.split())
-    assert "so do one or more spaces or tabs between the two words of `api_key`, as in `API key`" in text
+    assert ("so do one or more spaces or tabs between the two words of `api_key` or `private_key`, as in "
+            "`API key`") in text
     # What the paragraph says of each of its examples is what a test run does with it.
     nothing = testruncore.auth_core.Redactor()
     mask = testruncore.MASK
     for given, shown in (("RapidAPI key: abc", "RapidAPI key: " + mask), ("API key id: abc", "API key id: abc"),
                          ('{"API key id": "abc"}', '{"API key id": "%s"}' % mask),
                          ("API\nkey: abc", "API\nkey: abc"), ("Access key: abc", "Access key: abc"),
-                         ("Private key: abc", "Private key: abc"),
+                         ("Private key: abc", "Private key: " + mask),
                          ("see the docs for the API key: it is on page 2", "see the docs for the API key: " + mask),
                          ('<api key="abc"/>', '<api key="%s"/>' % mask),
                          ("password: abc, API key: def", "password: " + mask)):
@@ -430,3 +431,45 @@ def test_the_readme_says_a_name_written_with_a_space_is_hidden_and_what_stays_sh
     for link in ("?API+key=abc", "?API%20key=abc"):
         assert testruncore.mask_url("https://h.example/x" + link, nothing) == \
             "https://h.example/x" + link.replace("abc", mask)
+
+
+def test_the_readme_says_a_name_is_hidden_as_markdown_writes_it():
+    mask = testruncore.MASK
+    assert ("with a backslash before its `_` or `-`: `private\\_key: abc` is shown as `private\\_key: %s`" % mask
+            in " ".join(README.split()))
+    nothing = testruncore.auth_core.Redactor()
+    for mark in "_-":
+        for name in ("private", "api", "x\\_api"):
+            text = "%s\\%skey: abc" % (name, mark)
+            assert testruncore.mask_text(text, nothing) == text.replace("abc", mask)
+            assert json.loads(testruncore.mask_text(json.dumps({"note": text}), nothing)) == {
+                "note": text.replace("abc", mask)}
+
+
+def test_the_readme_lists_every_name_a_test_run_hides_a_field_by():
+    text = " ".join(README.split())
+    start = text.index("3. A field of a JSON or form-encoded body")
+    listed = text[start:text.index("(a `-` reads as `_`", start)]
+    assert re.findall(r"`([a-z_]+)`", listed) == list(testruncore.SENSITIVE_PARTS)
+    assert testruncore.mask_text('{"private_key_id": "abc"}', testruncore.auth_core.Redactor()) == \
+        '{"private_key_id": "%s"}' % testruncore.MASK
+
+
+def test_the_readme_says_how_much_of_a_pem_private_key_is_hidden():
+    text = " ".join(README.split())
+    assert ("of `private_key=-----BEGIN PRIVATE KEY-----` only `-----BEGIN` is hidden, and of "
+            "`private_key: -----BEGIN PRIVATE KEY-----` only that first line") in text
+    nothing = testruncore.auth_core.Redactor()
+    mask = testruncore.MASK
+    pem = "-----BEGIN PRIVATE KEY-----\nMIIEv1\n-----END PRIVATE KEY-----"
+    # One value: hidden whole.
+    for given in (json.dumps({"private_key": pem}), "<privateKey>%s</privateKey>" % pem,
+                  json.dumps({"name": "private_key", "value": pem}), 'private_key="%s" id=5' % pem):
+        shown = testruncore.mask_text(given, nothing)
+        assert "MIIEv1" not in shown and mask in shown, given
+    # Plain text without quotes, or no listed name before it: the key's lines are shown.
+    rest = "\nMIIEv1\n-----END PRIVATE KEY-----"
+    assert testruncore.mask_text("private_key=" + pem, nothing) == "private_key=%s PRIVATE KEY-----%s" % (mask, rest)
+    assert testruncore.mask_text("private_key: " + pem, nothing) == "private_key: %s%s" % (mask, rest)
+    assert testruncore.mask_text(pem, nothing) == pem
+    assert testruncore.hide_text("private_key: " + pem, nothing, "text/plain") == mask

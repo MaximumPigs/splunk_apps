@@ -4,6 +4,7 @@ These test new code, so none of them failed first against an older version; the 
 test_restcollector_testrun.py was run against a redactor that does nothing to see it bite.
 """
 import base64
+import itertools
 import json
 import time
 import tracemalloc
@@ -224,8 +225,9 @@ def test_text_behind_the_last_sensitive_name_is_not_searched_for_pairs_again(mon
         def match(self, text, at):
             return self.pattern.match(text, at)
     # No name here is written with a space, so the text is read once, by the patterns for one word.
-    counted = {field: Counted(getattr(tc._ONE_WORD, field)) for field in ("pair_or_none", "name")}
-    monkeypatch.setattr(tc, "_ONE_WORD", tc._ONE_WORD._replace(**counted))
+    one_word = tc._FIRST_READING.one_word
+    counted = {field: Counted(getattr(one_word, field)) for field in ("pair_or_none", "name")}
+    monkeypatch.setattr(tc, "_FIRST_READING", tc._FIRST_READING._replace(one_word=one_word._replace(**counted)))
     assert tc.mask_text("id: 5\nname: x", NONE, "text/plain") == "id: 5\nname: x"
     assert searched == []
     shown = tc.mask_text("id: 5\ntoken: a&b\nname: x\nuser: y", NONE, "text/plain")
@@ -3183,7 +3185,7 @@ def test_a_listed_name_written_with_a_space_is_read_as_written_with_an_underscor
     # Only the space inside the listed name is read in a name in no quotes.
     "API key id: abc",
     # Not on the list.
-    "Access key: abc", "Private key: abc", '{"Private key": "abc"}',
+    "Access key: abc", '{"Access key": "abc"}',
 ])
 def test_a_sentence_and_a_name_that_is_not_listed_stay_readable(text):
     assert record_and_request_body(text) == [text] * 2
@@ -3261,13 +3263,14 @@ def test_what_is_hidden_with_the_name_read_as_one_word_stays_hidden(shown_by, te
 ])
 def test_a_text_is_read_a_second_time_wherever_a_space_of_a_listed_name_may_be_written(written):
     # pylint: disable=protected-access
-    assert tc._SPACED_NAME.search("x API%skey=abc" % written)
+    assert tc._FIRST_READING.spaced_name.search("x API%skey=abc" % written)
+    assert tc._FULL_READING.spaced_name.search("x private%skey=abc" % written)
 
 
 @pytest.mark.parametrize("text", ["apikey=abc", "api_key=abc", "api-key=abc", "API keys", "an api, a key", "api key"])
 def test_the_second_reading_is_for_a_space_between_the_two_words_of_a_listed_name(text):
     # pylint: disable=protected-access
-    assert bool(tc._SPACED_NAME.search(text)) is (" " in text and "," not in text)
+    assert bool(tc._FIRST_READING.spaced_name.search(text)) is (" " in text and "," not in text)
 
 
 @pytest.mark.parametrize("text", ['API key: "a"b ' * 8000, '"API key":"' * 9000], ids=["glued", "quoted"])
@@ -3276,3 +3279,212 @@ def test_masking_hostile_text_full_of_names_with_a_space_takes_linear_time(text)
     started = time.process_time()
     tc.mask_text(text, NONE, "text/plain")
     assert time.process_time() - started < 4
+
+
+# ------------------------------------------- private keys: private_key, privatekey, "private key"
+
+
+@pytest.mark.parametrize("name", ["private_key", "privateKey", "private-key", "privatekey", "PRIVATE_KEY",
+                                  "PrivateKey", "private_key_id", "private_keys", "rsaPrivateKeyPem"])
+@pytest.mark.parametrize("text", [
+    '{"%s": "SEKRIT", "u": "bob"}',
+    '{"%s":"SEKRIT",}',
+    '{"note": "Error: %s: SEKRIT"}',
+    "%s=SEKRIT&page=2",
+    "%s: SEKRIT",
+    '<r><%s>SEKRIT</%s></r>',
+    '<r %s="SEKRIT"/>',
+    '{"name": "%s", "value": "SEKRIT"}',
+    '{"url": "/x?%s=SEKRIT"}',
+])
+def test_a_private_key_field_is_hidden(name, text):
+    given = text.replace("%s", name)
+    for shown in record_and_request_body(given):
+        assert "SEKRIT" not in shown and MASK in shown
+
+
+# Each is a way the two words or what joins them can be written; the value shows when such a text is not read with
+# the names added to the list.
+@pytest.mark.parametrize("shown_by, text", [
+    ("text", "private key: SEKRIT"),
+    ("text", "Private  Key=SEKRIT"),
+    ("text", '{"private\\u005fkey":"SEKRIT",}'),
+    ("text", '{"private\\u0020key":"SEKRIT",}'),
+    ("text", '<p name="private&#95;key" value="SEKRIT"/>'),
+    ("text", '<p name="private&#x5F;key" value="SEKRIT"/>'),
+    ("text", '<p name="private&#32;key" value="SEKRIT"/>'),
+    ("text", '<p name="private&lowbar;key" value="SEKRIT"/>'),
+    ("text", '<p name="private&UnderBar;key" value="SEKRIT"/>'),
+    # Markdown writes a backslash before a "_" or a "-"; the one of an escape JSON does not know is dropped.
+    ("text", "private\\_key: SEKRIT"),
+    ("text", "private\\-key: SEKRIT"),
+    ("text", "private\\key: SEKRIT"),
+    ("text", '{"private\\_key":"SEKRIT",}'),
+    ("text", '{"note": "private\\\\_key: SEKRIT"}'),
+    ("text", '<p name="private\\&#95;key" value="SEKRIT"/>'),
+    # A tab as a string writes it, and more plain spaces than any count in the pattern.
+    ("text", "private\\tkey: SEKRIT"),
+    ("text", "private \\t key=SEKRIT"),
+    ("text", '{"private\\tkey":"SEKRIT",}'),
+    ("text", '{"private%5Ctkey":"SEKRIT",}'),
+    ("text", '{"note": "private\\tkey: SEKRIT"}'),
+    pytest.param("text", "private" + " " * 6000 + "key: SEKRIT", id="text-thousands of spaces"),
+    ("url", '{"private%5Ctkey":"SEKRIT",}'),
+    ("url", '{"private%5C_key":"SEKRIT"}'),
+    ("url", '{"private%5C%5Fkey":"SEKRIT"}'),
+    ("url", "private+key=SEKRIT"),
+    ("url", "private%20key=SEKRIT"),
+    ("url", "private%5Fkey=SEKRIT"),
+    ("url", "private%255Fkey=SEKRIT"),
+    ("url", "private%2Dkey=SEKRIT"),
+    ("url", "a=1&private%5fkey=SEKRIT"),
+    ("form", "private%5Fkey=SEKRIT&p=2"),
+    # A listed name's value that takes in the private key's name: its own value is still found.
+    ("text", "api key = S1'private_key = SEKRIT'"),
+])
+def test_a_private_key_name_written_in_an_encoded_form_is_hidden(shown_by, text):
+    if shown_by == "url":
+        shown = tc.mask_url("https://h.example/x?" + text, NONE)
+    else:
+        shown = tc.mask_text(text, NONE, FORM if shown_by == "form" else "")
+    assert "SEKRIT" not in shown and MASK in shown
+
+
+@pytest.mark.parametrize("text", [
+    "a private network: yes", "the repository is private: true", '{"private": false, "keys_url": "x"}',
+    "private_ip: 10.0.0.1", "Access key: abc", "access_key=abc", "privately keyed: abc",
+])
+def test_what_only_looks_like_a_private_key_name_stays_readable(text):
+    for shown in record_and_request_body(text):
+        assert MASK not in shown
+
+
+# A value a private key's name newly hides can take in the start of another sensitive pair, whose end the rules that
+# come after would then show: ``private_key =`` takes ``S1'token`` here. So such a text is read without the name too.
+_KEY_TAKES_IN = "private_key = S1'token = Zq2'"
+_KEY_TAKES_IN_A_LINK = 'private_key=?token="x&Zq1"'
+
+
+@pytest.mark.parametrize("shown_by, text", [
+    (lambda text: tc.mask_text(text, NONE), _KEY_TAKES_IN),
+    (lambda text: tc.mask_text(text, NONE), "private key = S1'token = Zq2'"),
+    (lambda text: tc.mask_text(text, NONE), "privateKey = S1'password = Zq2'"),
+    (lambda text: tc.mask_text(text, NONE), "private_key = S1'API key = Zq2'"),
+    (lambda text: tc.mask_text(text, NONE), "private key = S1'api key = Zq2'"),
+    (lambda text: tc.mask_text(text, NONE), 'user&private_key=password: ")Zq1'),
+    (lambda text: tc.mask_text(text, NONE), 'Tok(X-private_key=token: "b"Zq3"")'),
+    (lambda text: tc.mask_text(json.dumps({"note": text}), NONE), _KEY_TAKES_IN),
+    (lambda text: tc.mask_text("{" + text, NONE), _KEY_TAKES_IN),
+    (lambda text: tc.mask_text(text, NONE, FORM), _KEY_TAKES_IN_A_LINK),
+    (lambda text: tc.mask_url("https://h.example/x?" + text, NONE), _KEY_TAKES_IN_A_LINK),
+    (lambda text: tc._line(text, NONE), _KEY_TAKES_IN_A_LINK),  # pylint: disable=protected-access
+    # Read with the name as one word, though another name of the text has a space or is no listed one.
+    (lambda text: tc.mask_text(text, NONE, "text/plain"), "private\\_key: Zq1, private_ key: b"),
+    (lambda text: tc.mask_text(text, NONE, "text/plain"), "private\\_key: Zq1, private__key: b"),
+    (lambda text: tc.mask_text(text, NONE, "text/plain"), "private\\-key: Zq1, private - key b"),
+], ids=["text", "spaced", "another word", "takes api key", "spaced both", "a form field",
+        "a call", "JSON string", "nearly JSON", "form", "URL", "message", "a backslash, and a space",
+        "a backslash, and two marks", "a backslash before a dash"])
+def test_what_is_hidden_without_the_private_key_names_stays_hidden(shown_by, text):
+    assert "Zq" not in shown_by(text)
+
+
+@pytest.mark.parametrize("text", [
+    'private_key: "a"b ' * 6000, 'private key: "a"b ' * 6000, '"private_key":"' * 6000, "private_key=?a&" * 6000,
+], ids=["glued", "spaced", "quoted", "links"])
+def test_masking_hostile_text_full_of_private_key_names_takes_linear_time(text):
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    started = time.process_time()
+    tc.mask_text(text, NONE, "text/plain")
+    assert time.process_time() - started < 4
+
+
+@pytest.mark.parametrize("text", [
+    ("private" + "\\" * 300) * 3000, ("private" + "_ " * 300) * 2000, ("private" + "&#95;" * 300) * 600,
+    ("private" + "\\t" * 300) * 1500, ("private" + " " * 300) * 2000, ("private" + "\\ " * 300) * 1500,
+], ids=["backslashes", "separators", "references", "written tabs", "spaces", "backslashes and spaces"])
+def test_looking_for_a_private_key_name_in_hostile_text_takes_linear_time(text):
+    started = time.process_time()
+    assert not tc._ADDED_NAME.search(text)  # pylint: disable=protected-access
+    assert time.process_time() - started < 1
+
+
+def test_every_way_a_space_in_a_private_key_name_is_read_is_also_looked_for():
+    # _ADDED_NAME decides whether a text is read with the added names at all: a way it misses leaves the value shown.
+    # pylint: disable=protected-access
+    written = ["_", "-", " ", "\t", "+", "%20", "%09", "%2B", "%2520", "\\", "%5C", "%255C", "\\t", "%5Ct", "%255Ct",
+               "\\u0020", "\\u0009", "\\u002b", "%5Cu0020", "\\\\t", "&#32;", "&#9;", "&#043;", "&#x20;", "&#x9", "&#X2b;",
+               "&Tab;", "&plus;", "&Tab", "t"]
+    names = ["private%skey" % "".join(joined) for count in (1, 2, 3)
+             for joined in itertools.product(written, repeat=count)]
+    read = [name for name in names if tc._FULL_READING.spaced_name.search(name)]
+    assert len(read) > 1000
+    assert [name for name in read if not tc._ADDED_NAME.search(name)] == []
+
+
+@pytest.mark.parametrize("text, readings", [
+    ("user: abc", ["first"]),
+    ("API key: abc", ["first", "first spaced"]),
+    ("private_key: abc", ["first", "all"]),
+    ("private&#95;key: abc", ["first", "all"]),
+    ("private%5Fkey: abc", ["first", "all"]),
+    ("private\\u002dkey: abc", ["first", "all"]),
+    ("private\\_key: abc", ["first", "all"]),
+    ("private\\key: abc", ["first", "all"]),
+    ("private\\ key: abc", ["first", "all spaced"]),
+    ("private\\tkey: abc", ["first", "all spaced"]),
+    ("private%5Ctkey: abc", ["first", "all spaced"]),
+    ("privatetkey: abc", ["first"]),
+    ("private key: abc", ["first", "all spaced"]),
+    ("private%20key: abc", ["first", "all spaced"]),
+    ("private key: abc, privateKey: abc", ["first", "all", "all spaced"]),
+    ("API key: abc, privatekey: abc", ["first", "first spaced", "all", "all spaced"]),
+])
+def test_a_text_is_read_only_in_the_ways_its_names_are_written(text, readings):
+    # Each reading costs as much as the first: one that can find nothing new makes a long answer that much slower.
+    # pylint: disable=protected-access
+    read = []
+
+    def spans_of(given):
+        names = tc._NAMES.get()
+        read.append(("all" if "private_key" in names.parts else "first") + (" spaced" if names.spaced else ""))
+        return [(0, 1)] if given == text else []
+    assert tc._read_each_way(text, spans_of) == [(0, 1)]
+    assert read == readings
+
+
+@pytest.mark.parametrize("text, others", [
+    ("private_key: abc", []), ("a\\_b: abc", []), ("private\\key: abc", []), ("\\_token: abc", []),
+    ("private\\_key: abc", ["private_key: abc"]), ("client\\\\_secret\\-id: abc", ["client_secret-id: abc"]),
+])
+def test_a_text_is_read_without_markdowns_backslashes_only_where_that_can_find_a_name(text, others):
+    # pylint: disable=protected-access
+    read = []
+
+    def spans_of(given):
+        read.append(given)
+        # The value, and in the text as it stands its first character.
+        return [(given.index("abc"), len(given))] if given != text else [(0, 1)]
+    value = (text.index("abc"), len(text))
+    assert tc._read_text(text, spans_of) == [(0, 1)] + ([value] if others else [])
+    assert list(dict.fromkeys(read)) == [text] + others
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("private\\_key=abc id=5", "private\\_key=%s id=5"),
+    ('see \\_this\\_, private\\_key: "abc" and id', 'see \\_this\\_, private\\_key: "%s" and id'),
+    ('{"note": "x private\\\\_key: abc", "id": 5}', '{"note": "x private\\\\_key: %s", "id": 5}'),
+    ('{"note": "private\\\\_key=abc",}', '{"note": "private\\\\_key=%s",}'),
+    ("access\\_token\\_id: abc", "access\\_token\\_id: %s"),
+    ("a\\_b: abc", "a\\_b: abc"),
+])
+def test_only_the_value_behind_a_name_written_as_markdown_does_is_hidden(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+def test_a_name_added_to_the_list_is_read_beside_the_names_it_began_with():
+    # A name added later is left out of _FIRST_PARTS and found by _ADDED_NAME, or what its value takes in is shown.
+    # pylint: disable=protected-access
+    assert tc._FIRST_PARTS == ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization")
+    added = set(tc.SENSITIVE_PARTS) - set(tc._FIRST_PARTS)
+    assert added and all(tc._ADDED_NAME.search(name) and tc._ADDED_AS_ONE_WORD.search(name) for name in added)

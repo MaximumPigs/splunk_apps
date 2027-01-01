@@ -417,3 +417,24 @@ def test_only_post_is_answered_and_no_session_is_401(target, splunk):
     with pytest.raises(urllib.error.HTTPError) as info:
         urllib.request.urlopen(request, context=context, timeout=30)
     assert info.value.code == 401
+
+
+def test_a_private_key_is_hidden_by_its_name(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcpkey")
+    listed = new_name("rcakey")  # an access key is not on the list: it shows that the echo came back
+    pem = "-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----" % marker
+    # The note is last: in the record, which is this body as one JSON string, its value runs to the end.
+    body = {"access_key": listed, "private_key": pem, "privateKey": marker, "private_key_id": marker,
+            "note": "new private key: %s" % marker}
+    shown = {"access_key": listed, "private_key": MASK, "privateKey": MASK, "private_key_id": MASK,
+             "note": "new private key: %s" % MASK}
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo?private_key=%s&page=2" % (mock_url, marker),
+        "collect_method": "post_with_body", "data_field": "body", "collect_body": json.dumps(body)})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert sent["request"]["url"] == "%s/echo?private_key=%s&page=2" % (mock_url, MASK), sent["request"]
+    assert json.loads(sent["request"]["body"]) == shown, sent["request"]
+    assert listed in answer["records"][0]["text"] and MASK in answer["records"][0]["text"], answer["records"]
+    assert marker not in json.dumps(answer)

@@ -84,12 +84,12 @@ ENDPOINT_KEYS = ("name", "settings", "earliest", "latest", "hide_values")
 # one of these, ignoring case and treating - as _, is hidden: a secret the account does not store is
 # still a secret. So is the value of a name and value pair whose name holds one. Spaces and tabs
 # where one of these has its _ read as that _ ("API key"), in an API's display names.
-SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization")
-# The two words of each listed name that has a _: built from the list, so a name added there is read alike.
-_TWO_WORDS = tuple(part.split("_") for part in SENSITIVE_PARTS if "_" in part)
+SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization", "private_key",
+                   "privatekey")
+# The list without the names added to it since. A value a new name hides can take in the start of another pair, whose
+# end the rules that come after would then show: so a text that may hold a new name is read without it as well.
+_FIRST_PARTS = tuple(part for part in SENSITIVE_PARTS if part not in ("private_key", "privatekey"))
 _SPACES = r"[ \t]+"
-# The space between such words, for a name in no quotes: it takes in no other words.
-_SPACED = "|".join(r"(?<=(?i:%s))%s(?=(?i:%s))" % (first, _SPACES, second) for first, second in _TWO_WORDS)
 
 HIDDEN_DEPTH = "(hidden: too deeply nested to be checked for secrets)"
 FORBIDDEN = ("You can see the collectors but not test them: only the admin and sc_admin roles, or "
@@ -430,41 +430,81 @@ _VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img", "input", "
 # ``word``: a word that makes a name sensitive, wherever ``sensitive`` would see one. ``pair_or_none``: also a pair
 # with nothing before the separator, ``password=&abc``. ``name``: the name alone. ``whole_name``: the name before a
 # list, an object or a string; one whose quote is escaped is read where its string is, by _json_string_spans.
-_Names = collections.namedtuple("_Names", "spaced word pair pair_or_none name whole_name link_head")
+_Names = collections.namedtuple("_Names", "parts spaced word pair pair_or_none name whole_name link_head")
 
 
-def _names_for(spaced):
+def _two_words(parts):
+    """The two words of each listed name that has a _: built from the list, so a name added there is read alike."""
+    return [part.split("_") for part in parts if "_" in part]
+
+
+def _names_for(parts, spaced):
     between = "(?:[_-]|%s)" % _SPACES if spaced else "[_-]"
-    head = _pair_head(r"(?:(?:" + _SPACED + r")[\w.-]{1,200})?" if spaced else "")
+    # The space between two such words, for a name in no quotes: it takes in no other words.
+    gap = "|".join(r"(?<=(?i:%s))%s(?=(?i:%s))" % (first, _SPACES, second) for first, second in _two_words(parts))
+    head = _pair_head(r"(?:(?:" + gap + r")[\w.-]{1,200})?" if spaced else "")
     character = r"""[^\s"<>=]"""
     return _Names(
+        parts,
         spaced,
-        re.compile("(?=%s)" % "|".join(part.replace("_", between) for part in SENSITIVE_PARTS), re.IGNORECASE),
+        re.compile("(?=%s)" % "|".join(part.replace("_", between) for part in parts), re.IGNORECASE),
         re.compile(head + "(?P<value>" + _PAIR_VALUE + ")"),
         re.compile(head + "(?P<value>" + _PAIR_VALUE + r"|(?=[,;&}\]<>]))"),
         re.compile(head),
         re.compile(r"""(?!(?<=\\)["'])""" + head),
-        _link_head("(?:%s|%s)" % (character, _SPACED) if spaced else character))
+        _link_head("(?:%s|%s)" % (character, gap) if spaced else character))
 
 
-_ONE_WORD = _names_for(False)
-_SPACED_TOO = _names_for(True)
-# Which of the two the rules below read by. A context variable: the REST handler's process serves several requests.
-# Text is read by ``_read_twice``, which sets it; a parsed JSON field's name is read with a space (``sensitive``).
-_NAMES = contextvars.ContextVar("restcollector_names", default=_SPACED_TOO)
 # Where a listed name may stand with a space in it, as it is or in the usual encodings: only such a text is read a
 # second time. A way missed here leaves that name unread, and never shows what reading it as one word finds.
 _SPACE_WRITTEN = (r"(?:\+|%(?:25){0,8}(?:20|09|2[Bb])"
                   r"|(?:\\|%(?:25){0,8}5[Cc]){1,300}(?:[ \tt]|u00(?:20|09|2[Bb]))"
                   r"|&(?:#0{0,8}(?:32|9|43)|#[xX]0{0,8}(?:20|9|2[Bb])|Tab|plus);?)")
-_SPACED_NAME = re.compile("|".join(r"%s(?![_-]?%s)[ \t]*(?:%s[ \t]*){0,300}%s" % (first, second, _SPACE_WRITTEN, second)
-                                   for first, second in _TWO_WORDS), re.IGNORECASE)
+
+# What a list of names reads a text by: its names as one word, the same with a space in a listed one read too, and
+# where such a name may stand with a space in it.
+_Reading = collections.namedtuple("_Reading", "one_word spaced_too spaced_name")
 
 
-def _read_twice(text, spans_of):
+def _reading(parts):
+    spaced_name = "|".join(r"%s(?![_-]?%s)[ \t]*(?:%s[ \t]*){0,300}%s" % (first, second, _SPACE_WRITTEN, second)
+                           for first, second in _two_words(parts))
+    return _Reading(_names_for(parts, False), _names_for(parts, True), re.compile(spaced_name, re.IGNORECASE))
+
+
+_FIRST_READING = _reading(_FIRST_PARTS)
+_FULL_READING = _reading(SENSITIVE_PARTS)
+# Which names the rules below read by. A context variable: the REST handler's process serves several requests.
+# Text is read by ``_read_each_way``, which sets it; a parsed JSON field's name is read by every name (``sensitive``).
+_NAMES = contextvars.ContextVar("restcollector_names", default=_FULL_READING.spaced_too)
+
+
+# What joins the two words of a name: ``_``, ``-`` and backslashes (Markdown writes ``private\_key``, and a JSON reader
+# drops the one of ``private\key``), and with ``space`` a space too, each as it is or in the usual encodings, a tab also
+# as the ``\t`` of a string: all that ``_SPACE_WRITTEN`` knows. Every part is read in one way only, so that a long run of
+# them stays linear; the count keeps the regex engine's memory small, and plain spaces and tabs are not counted.
+def _added_name(space):
+    """Where a name added to the list may stand; ``space``: also one written with a space."""
+    plain, percent, decimal, hexadecimal, named, tab, blanks = (
+        (r"\\_+-", "5[CF]|2[DB]|20|09", "9[25]|4[53]|32|9", "5[CF]|2[DB]|20|9", "bsol|lowbar|UnderBar|plus|Tab",
+         r"|(?:(?<=\\)|(?<=5C))t", r"[ \t]*")
+        if space else (r"\\_-", "5[CF]|2D", "9[25]|45", "5[CF]|2D", "bsol|lowbar|UnderBar", "", ""))
+    return re.compile(r"private%s(?:(?:[%s]|(?:%%(?:25){0,8}|u00)(?:%s)|&(?:#0{0,8}(?:%s)|#X0{0,8}(?:%s)|%s);?%s)%s)"
+                      r"{0,5000}key" % (blanks, plain, percent, decimal, hexadecimal, named, tab, blanks), re.IGNORECASE)
+
+
+# Encoders leave letters as they are: only a text with such a name is read with the names added to the list. A way
+# missed here leaves them unread, and never shows what is hidden without them.
+_ADDED_NAME = _added_name(True)
+# The same with no space in it. Where there is none, reading the names as one word again finds what it did without them.
+_ADDED_AS_ONE_WORD = _added_name(False)
+
+
+def _read_each_way(text, spans_of):
     """What to hide of ``text``: all that ``spans_of`` finds with every name read as one word, and, where a listed
-    name may stand with a space in it, all it finds reading that too. Both, never the second alone: a value the
-    second newly hides can take in the start of another pair, and the rules that come after would show its end."""
+    name may stand with a space in it, all it finds reading that too; first by the names the list began with, then,
+    where a name added since may stand, by all of them. Every reading adds to the others, never stands alone: a value
+    one newly hides can take in the start of another pair, and the rules that come after would show its end."""
     def read(names):
         token = _NAMES.set(names)
         try:
@@ -472,18 +512,44 @@ def _read_twice(text, spans_of):
         finally:
             _NAMES.reset(token)
 
-    spans = read(_ONE_WORD)
-    return _also(spans, read(_SPACED_TOO)) if _SPACED_NAME.search(text) else spans
+    spans = read(_FIRST_READING.one_word)
+    if _FIRST_READING.spaced_name.search(text):
+        spans = _also(spans, read(_FIRST_READING.spaced_too))
+    if _ADDED_NAME.search(text):
+        if _ADDED_AS_ONE_WORD.search(text):
+            spans = _also(spans, read(_FULL_READING.one_word))
+        if _FULL_READING.spaced_name.search(text):
+            spans = _also(spans, read(_FULL_READING.spaced_too))
+    return spans
+
+
+# A "_" or "-" in a name as Markdown writes it, ``private\_key``: the rules for pairs see only ``_key``, behind the
+# backslash.
+_MARKDOWN_MARK = re.compile(r"(?<=\w)\\+[_-](?=\w)")
+
+
+def _read_text(text, spans_of):
+    """What to hide of a body, a record or a string in one that is no form: what ``_read_each_way`` finds in it, and
+    in the same text without the backslashes Markdown puts in a name. That adds to the rest as well, and is left out
+    where it cannot find anything."""
+    spans = _read_each_way(text, spans_of)
+    if not _MARKDOWN_MARK.search(text):
+        return spans
+    plain = _MARKDOWN_MARK.sub(lambda mark: mark.group()[-1], text)
+    if not _FULL_READING.spaced_too.word.search(plain):
+        return spans
+    return _also(spans, _as_written(_read_each_way(plain, spans_of), text, _MARKDOWN_MARK))
 
 
 def sensitive(name):
     """True when a field's name says it holds a secret."""
     if not isinstance(name, str):
         return False
+    names = _NAMES.get()
     text = name.lower().replace("-", "_")
-    if _NAMES.get().spaced:
+    if names.spaced:
         text = re.sub(_SPACES, "_", text)
-    return any(part in text for part in SENSITIVE_PARTS)
+    return any(part in text for part in names.parts)
 
 
 def _query_spans(text):
@@ -504,7 +570,7 @@ def _mask_query(text, start=0, end=None):
     those of the parameters of the links in it, and what is sensitive in the JSON it holds, written out or
     percent-encoded."""
     end = len(text) if end is None else end
-    return _replaced(text, _read_twice(text, lambda given: _query_text_spans(given, start, end)))
+    return _replaced(text, _read_each_way(text, lambda given: _query_text_spans(given, start, end)))
 
 
 def _query_text_spans(text, start, end):
@@ -1577,7 +1643,7 @@ def _mask_string(text, redactor):
     text = redact_text(text, redactor)
     # Not _mask_query: a string is no form or URL of its own. _string_spans reads its links, the encoded
     # values in it and the JSON written out in it.
-    return _replaced(text, _read_twice(text, _string_spans))
+    return _replaced(text, _read_text(text, _string_spans))
 
 
 def _shown_names(value, redactor):
@@ -1924,11 +1990,11 @@ def _mask_structured(text, redactor, content_type):
                 return redact_text(shown, redactor)
         # Not valid JSON (a template can build a near miss): the same rule on its text.
         text = redact_text(text, redactor)
-        return redact_text(_replaced(text, _read_twice(text, _near_json_spans)), redactor)
+        return redact_text(_replaced(text, _read_text(text, _near_json_spans)), redactor)
     text = redact_text(text, redactor)
     if "x-www-form-urlencoded" in (content_type or "").lower():
         return redact_text(_mask_query(text), redactor)
-    spans = _read_twice(text, lambda given: _plain_spans(given, first))
+    spans = _read_text(text, lambda given: _plain_spans(given, first))
     return redact_text(_replaced(text, spans), redactor)
 
 
@@ -2133,7 +2199,7 @@ def _line(text, redactor):
     # Not _mask_query: a sentence has no query of its own, and its words are no pairs. The parameters of a
     # link in it are read by _link_spans and its JSON by _packed_spans.
     text = redact_text(text, redactor)
-    return truncate(_replaced(text, _read_twice(text, _line_spans)))[0]
+    return truncate(_replaced(text, _read_each_way(text, _line_spans)))[0]
 
 
 def _line_spans(text):
