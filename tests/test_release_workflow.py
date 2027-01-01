@@ -260,3 +260,83 @@ def test_actions_stay_pinned_to_commit_shas(name):
     text = (WORKFLOWS / name).read_text(encoding="utf-8")
     for ref in re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", text):
         assert re.search(r"@[0-9a-f]{40}$", ref), ref
+
+
+def _runs_on(step, event, ref):
+    """Whether the step's `if:` holds for a run of this event on this ref.
+
+    Reads only the terms it knows, joined by &&. Anything else fails the test
+    rather than being guessed at.
+    """
+    conditions = re.findall(r"(?m)^        if: (.+)$", step)
+    assert len(conditions) == 1, step
+    known = {
+        "github.event_name == 'push'": event == "push",
+        "startsWith(github.ref, 'refs/tags/')": ref.startswith("refs/tags/"),
+    }
+    terms = [term.strip() for term in conditions[0].split("&&")]
+    unknown = [term for term in terms if term not in known]
+    assert not unknown, f"teach this test to read {unknown}"
+    return all(known[term] for term in terms)
+
+
+@pytest.mark.parametrize("step_name", ["Build release notes", "Publish GitHub release"])
+@pytest.mark.parametrize("event, ref, runs", [
+    ("push", "refs/tags/demo-v1.0.1", True),
+    # "Use workflow from" offers tags. Such a run packages the app typed in,
+    # which need not be the tag's, so it must not reach that tag's release.
+    ("workflow_dispatch", "refs/tags/demo-v1.0.1", False),
+    ("workflow_dispatch", "refs/heads/main", False),
+])
+def test_only_a_pushed_tag_publishes(step_name, event, ref, runs):
+    assert _runs_on(_step(step_name), event, ref) is runs
+
+
+def _run_resolve_step(tmp_path, event, ref_name, typed):
+    """Run the resolve step's own script where the only app is `demo`."""
+    default = tmp_path / "apps" / "demo" / "default"
+    default.mkdir(parents=True)
+    (default / "app.conf").write_text("", encoding="utf-8")
+    script = textwrap.dedent(_step("Resolve app name and version").split("run: |\n", 1)[1])
+    output = tmp_path / "github_output"
+    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF_NAME=ref_name,
+               MANUAL_APP=typed, GITHUB_OUTPUT=str(output))
+    r = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    written = output.read_text(encoding="utf-8").splitlines() if output.exists() else []
+    return r, written
+
+
+@_needs_shell
+def test_a_pushed_tag_releases_the_tags_app_and_version(tmp_path):
+    r, written = _run_resolve_step(tmp_path, "push", "demo-v1.0.1", typed="")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert written == ["name=demo", "tag_version=1.0.1"]
+    assert r.stdout == "Releasing demo (tag version: 1.0.1)\n"
+
+
+@_needs_shell
+@pytest.mark.parametrize("ref_name, typed, tag_version", [
+    ("main", "demo", ""),
+    ("other-v1.1.1", "demo", ""),
+    # Should the box ever arrive empty, the script takes the app from the tag.
+    # Such a run still publishes nothing, so it must not say it does.
+    ("demo-v1.0.1", "", "1.0.1"),
+])
+def test_a_run_by_hand_says_it_is_a_dry_run(tmp_path, ref_name, typed, tag_version):
+    r, written = _run_resolve_step(tmp_path, "workflow_dispatch", ref_name, typed)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert written == ["name=demo", f"tag_version={tag_version}"]
+    assert r.stdout == "Dry run of demo: nothing will be published\n"
+
+
+@_needs_shell
+@pytest.mark.parametrize("event, ref_name, typed, asked_for", [
+    ("workflow_dispatch", "main", "nope", "nope"),
+    ("workflow_dispatch", "demo-v1.0.1", "nope", "nope"),
+    ("push", "nope-v1.0.0", "", "nope-v1.0.0"),
+])
+def test_an_unknown_app_is_reported_as_it_was_asked_for(tmp_path, event, ref_name, typed, asked_for):
+    r, written = _run_resolve_step(tmp_path, event, ref_name, typed)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert written == []
+    assert r.stdout == f"::error::No app at apps/nope (resolved from '{asked_for}')\n"
