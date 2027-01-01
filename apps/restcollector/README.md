@@ -1122,11 +1122,12 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    rule for the headers it indexes (see "Results"). With **Hide every value**, `safe_headers` shows
    nothing more in a test run.
 3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
-   ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
-   `authorization` (a `-` reads as `_`, and so do one or more spaces or tabs between the two words of
-   `api_key`, as in `API key`) is `********`, however deeply it is nested, so
-   `access_token`, `client_secret` and `next_token` are hidden too, also in JSON that a URL or a form
-   holds as a parameter (see "JSON in a parameter" below). In text that is neither JSON nor a
+   ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`,
+   `authorization`, `private_key` or `privatekey` (a `-` reads as `_`, and so do one or more spaces or
+   tabs between the two words of `api_key` or `private_key`, as in `API key`) is `********`, however
+   deeply it is nested, so `access_token`, `client_secret`, `next_token` and `privateKey` are hidden
+   too, also in JSON that a URL or a form holds as a parameter (see "JSON in a parameter" below). So
+   is `private_key_id`, though it only says which key it is. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
    space; a value in quotes, to its closing quote, or further when text is glued to that quote, see below); a
@@ -1138,16 +1139,40 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    (`<wsse:User wsse:Password="abc"/>` is shown as `<wsse:User wsse:Password="********"/>`);
    `xmlns:token="urn:x"`, which names a namespace, is shown.
 
-   A name with a space, as APIs give for display (`API key`), is hidden as `api_key` is: as a JSON
-   field, in a name and value pair or a `name: value` pair, and as a form field or a link's parameter
-   (`?API+key=abc`, `?API%20key=abc`), also inside a longer name such as a JSON field `API key id`. A
-   name in no quotes in plain text takes in a space only between those two words: `RapidAPI key: abc`
-   is hidden, `API key id: abc` is shown. A line break between the two words does not count, and
-   `Access key` and `Private key` are not on the list. Words after such a name cannot be told from a
-   value, so in a sample record or a request body `see the docs for the API key: it is on page 2` is
+   A name with a space, as APIs give for display (`API key`, `Private key`), is hidden as `api_key`
+   and `private_key` are: as a JSON field, in a name and value pair or a `name: value` pair, and as a
+   form field or a link's parameter (`?API+key=abc`, `?API%20key=abc`), also inside a longer name such
+   as a JSON field `API key id`. A name in no quotes in plain text takes in a space only between the
+   two words of the listed name: `RapidAPI key: abc` is hidden, `API key id: abc` is shown. A line
+   break between the two words does not count, and `Access key` is not on the list. Words after such
+   a name cannot be told from a value, so in a sample record or a request body `see the docs for the API key: it is on page 2` is
    shown as `see the docs for the API key: ********`. There, too, the tag `<api key="abc"/>` reads as
    `api key=`, so its value is hidden. A name in no quotes with a space does not begin another field
    (see the list below): `password: abc, API key: def` is shown as `password: ********`.
+
+   In text that is neither JSON nor a form, and in text a JSON string holds, a name also counts as
+   Markdown writes it, with a backslash before its `_` or `-`: `private\_key: abc` is shown as
+   `private\_key: ********`.
+
+   In a sample record and a request body, a private key block is one `********` whatever name it stands
+   under, or none: from its `-----BEGIN PRIVATE KEY-----` line to the next `END` line of a private key, both lines
+   included. So are the `RSA`, `EC`, `ENCRYPTED` and `OPENSSH PRIVATE KEY` blocks, the `PGP PRIVATE KEY BLOCK` and
+   ssh.com's `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`. The block's line breaks may be real ones or written as
+   `\n` in a JSON string, and it may stand in an XML element or be percent-encoded in a form. Where a JSON list
+   holds one line of the key in each item, each of those items is `********`. Certificates and public keys are
+   shown.
+
+   With no `END` line (an answer cut short, say), all behind the `BEGIN` line is hidden to the end of the text.
+   Inside a JSON string, an XML element or a form field, it is hidden to the end of that value only, so the other
+   fields can still be read; where it is not certain that the value ends, the rest of the text is hidden. So it is,
+   outside a text that is whole JSON, when a value holds nothing behind the `BEGIN` line, since the key may follow
+   it line by line. A form field that holds percent-encoded JSON is hidden to the end of the field. In a JSON list,
+   every text item behind one that ends in the `BEGIN` line is `********`, up to the first item that is not text.
+
+   Not found this way: a key written as base64 or hex of the whole block, a key with no `BEGIN` line (a PuTTY
+   file, a JSON Web Key) and a key whose lines arrive as separate records or, in JSON, each in a field or an
+   object of its own. Tick **Hide every value** for an API that answers like that. URLs, headers and messages
+   are not searched for key blocks.
 
    A list or an object behind such a name is hidden whole, also as Python, JavaScript or Java writes one:
    `{'token': {'a': b'x', 'b': 'y'}, 'user': 'bob'}` is shown as `{'token': ********, 'user': 'bob'}`,
@@ -1347,7 +1372,8 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    would hold. A body that is not text shows only its size, and one nested too deeply to be checked
    is not shown.
 
-**Hide every value.** The rules above find a secret by its value or its field's name, so an API that writes
+**Hide every value.** The rules above find a secret by its value, its field's name or, a private key, the
+line that begins it, so an API that writes
 one in a way they do not read shows it. **Hide every value** on the collector form (`hide_values` on the
 endpoint) does not depend on recognising one: a result made with it shows names, and the lists and objects of
 JSON, with `********` for values.

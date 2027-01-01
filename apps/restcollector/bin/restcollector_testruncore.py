@@ -28,7 +28,8 @@ a secret, then the text is cut to ``MAX_TEXT`` characters. In that order, so a s
 the cut can never be shown in part. In all but a header value the names include those of the
 parameters of a link held in the text: a third party's token in a next-page URL is a secret the
 account does not store. In a request body and a sample record they are also those of XML elements
-and attributes, and a name given in one field, attribute or element with its value in another. A
+and attributes, and a name given in one field, attribute or element with its value in another, and a private key
+block is replaced whatever name it stands under (``_key_block_spans``). A
 string of a JSON text is read for all of these, and for the JSON and the "name: value" pairs in it,
 up to ``MAX_STRINGS_DEEP`` strings deep. In all but a header value, JSON percent-encoded in full or in part is read by
 the same rules, each encoding counting as one of those levels, and only the sensitive values are
@@ -84,12 +85,12 @@ ENDPOINT_KEYS = ("name", "settings", "earliest", "latest", "hide_values")
 # one of these, ignoring case and treating - as _, is hidden: a secret the account does not store is
 # still a secret. So is the value of a name and value pair whose name holds one. Spaces and tabs
 # where one of these has its _ read as that _ ("API key"), in an API's display names.
-SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization")
-# The two words of each listed name that has a _: built from the list, so a name added there is read alike.
-_TWO_WORDS = tuple(part.split("_") for part in SENSITIVE_PARTS if "_" in part)
+SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization", "private_key",
+                   "privatekey")
+# The list without the names added to it since. A value a new name hides can take in the start of another pair, whose
+# end the rules that come after would then show: so a text that may hold a new name is read without it as well.
+_FIRST_PARTS = tuple(part for part in SENSITIVE_PARTS if part not in ("private_key", "privatekey"))
 _SPACES = r"[ \t]+"
-# The space between such words, for a name in no quotes: it takes in no other words.
-_SPACED = "|".join(r"(?<=(?i:%s))%s(?=(?i:%s))" % (first, _SPACES, second) for first, second in _TWO_WORDS)
 
 HIDDEN_DEPTH = "(hidden: too deeply nested to be checked for secrets)"
 FORBIDDEN = ("You can see the collectors but not test them: only the admin and sc_admin roles, or "
@@ -430,41 +431,81 @@ _VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img", "input", "
 # ``word``: a word that makes a name sensitive, wherever ``sensitive`` would see one. ``pair_or_none``: also a pair
 # with nothing before the separator, ``password=&abc``. ``name``: the name alone. ``whole_name``: the name before a
 # list, an object or a string; one whose quote is escaped is read where its string is, by _json_string_spans.
-_Names = collections.namedtuple("_Names", "spaced word pair pair_or_none name whole_name link_head")
+_Names = collections.namedtuple("_Names", "parts spaced word pair pair_or_none name whole_name link_head")
 
 
-def _names_for(spaced):
+def _two_words(parts):
+    """The two words of each listed name that has a _: built from the list, so a name added there is read alike."""
+    return [part.split("_") for part in parts if "_" in part]
+
+
+def _names_for(parts, spaced):
     between = "(?:[_-]|%s)" % _SPACES if spaced else "[_-]"
-    head = _pair_head(r"(?:(?:" + _SPACED + r")[\w.-]{1,200})?" if spaced else "")
+    # The space between two such words, for a name in no quotes: it takes in no other words.
+    gap = "|".join(r"(?<=(?i:%s))%s(?=(?i:%s))" % (first, _SPACES, second) for first, second in _two_words(parts))
+    head = _pair_head(r"(?:(?:" + gap + r")[\w.-]{1,200})?" if spaced else "")
     character = r"""[^\s"<>=]"""
     return _Names(
+        parts,
         spaced,
-        re.compile("(?=%s)" % "|".join(part.replace("_", between) for part in SENSITIVE_PARTS), re.IGNORECASE),
+        re.compile("(?=%s)" % "|".join(part.replace("_", between) for part in parts), re.IGNORECASE),
         re.compile(head + "(?P<value>" + _PAIR_VALUE + ")"),
         re.compile(head + "(?P<value>" + _PAIR_VALUE + r"|(?=[,;&}\]<>]))"),
         re.compile(head),
         re.compile(r"""(?!(?<=\\)["'])""" + head),
-        _link_head("(?:%s|%s)" % (character, _SPACED) if spaced else character))
+        _link_head("(?:%s|%s)" % (character, gap) if spaced else character))
 
 
-_ONE_WORD = _names_for(False)
-_SPACED_TOO = _names_for(True)
-# Which of the two the rules below read by. A context variable: the REST handler's process serves several requests.
-# Text is read by ``_read_twice``, which sets it; a parsed JSON field's name is read with a space (``sensitive``).
-_NAMES = contextvars.ContextVar("restcollector_names", default=_SPACED_TOO)
 # Where a listed name may stand with a space in it, as it is or in the usual encodings: only such a text is read a
 # second time. A way missed here leaves that name unread, and never shows what reading it as one word finds.
 _SPACE_WRITTEN = (r"(?:\+|%(?:25){0,8}(?:20|09|2[Bb])"
                   r"|(?:\\|%(?:25){0,8}5[Cc]){1,300}(?:[ \tt]|u00(?:20|09|2[Bb]))"
                   r"|&(?:#0{0,8}(?:32|9|43)|#[xX]0{0,8}(?:20|9|2[Bb])|Tab|plus);?)")
-_SPACED_NAME = re.compile("|".join(r"%s(?![_-]?%s)[ \t]*(?:%s[ \t]*){0,300}%s" % (first, second, _SPACE_WRITTEN, second)
-                                   for first, second in _TWO_WORDS), re.IGNORECASE)
+
+# What a list of names reads a text by: its names as one word, the same with a space in a listed one read too, and
+# where such a name may stand with a space in it.
+_Reading = collections.namedtuple("_Reading", "one_word spaced_too spaced_name")
 
 
-def _read_twice(text, spans_of):
+def _reading(parts):
+    spaced_name = "|".join(r"%s(?![_-]?%s)[ \t]*(?:%s[ \t]*){0,300}%s" % (first, second, _SPACE_WRITTEN, second)
+                           for first, second in _two_words(parts))
+    return _Reading(_names_for(parts, False), _names_for(parts, True), re.compile(spaced_name, re.IGNORECASE))
+
+
+_FIRST_READING = _reading(_FIRST_PARTS)
+_FULL_READING = _reading(SENSITIVE_PARTS)
+# Which names the rules below read by. A context variable: the REST handler's process serves several requests.
+# Text is read by ``_read_each_way``, which sets it; a parsed JSON field's name is read by every name (``sensitive``).
+_NAMES = contextvars.ContextVar("restcollector_names", default=_FULL_READING.spaced_too)
+
+
+# What joins the two words of a name: ``_``, ``-`` and backslashes (Markdown writes ``private\_key``, and a JSON reader
+# drops the one of ``private\key``), and with ``space`` a space too, each as it is or in the usual encodings, a tab also
+# as the ``\t`` of a string: all that ``_SPACE_WRITTEN`` knows. Every part is read in one way only, so that a long run of
+# them stays linear; the count keeps the regex engine's memory small, and plain spaces and tabs are not counted.
+def _added_name(space):
+    """Where a name added to the list may stand; ``space``: also one written with a space."""
+    plain, percent, decimal, hexadecimal, named, tab, blanks = (
+        (r"\\_+-", "5[CF]|2[DB]|20|09", "9[25]|4[53]|32|9", "5[CF]|2[DB]|20|9", "bsol|lowbar|UnderBar|plus|Tab",
+         r"|(?:(?<=\\)|(?<=5C))t", r"[ \t]*")
+        if space else (r"\\_-", "5[CF]|2D", "9[25]|45", "5[CF]|2D", "bsol|lowbar|UnderBar", "", ""))
+    return re.compile(r"private%s(?:(?:[%s]|(?:%%(?:25){0,8}|u00)(?:%s)|&(?:#0{0,8}(?:%s)|#X0{0,8}(?:%s)|%s);?%s)%s)"
+                      r"{0,5000}key" % (blanks, plain, percent, decimal, hexadecimal, named, tab, blanks), re.IGNORECASE)
+
+
+# Encoders leave letters as they are: only a text with such a name is read with the names added to the list. A way
+# missed here leaves them unread, and never shows what is hidden without them.
+_ADDED_NAME = _added_name(True)
+# The same with no space in it. Where there is none, reading the names as one word again finds what it did without them.
+_ADDED_AS_ONE_WORD = _added_name(False)
+
+
+def _read_each_way(text, spans_of):
     """What to hide of ``text``: all that ``spans_of`` finds with every name read as one word, and, where a listed
-    name may stand with a space in it, all it finds reading that too. Both, never the second alone: a value the
-    second newly hides can take in the start of another pair, and the rules that come after would show its end."""
+    name may stand with a space in it, all it finds reading that too; first by the names the list began with, then,
+    where a name added since may stand, by all of them. Every reading adds to the others, never stands alone: a value
+    one newly hides can take in the start of another pair, and the rules that come after would show its end."""
     def read(names):
         token = _NAMES.set(names)
         try:
@@ -472,18 +513,44 @@ def _read_twice(text, spans_of):
         finally:
             _NAMES.reset(token)
 
-    spans = read(_ONE_WORD)
-    return _also(spans, read(_SPACED_TOO)) if _SPACED_NAME.search(text) else spans
+    spans = read(_FIRST_READING.one_word)
+    if _FIRST_READING.spaced_name.search(text):
+        spans = _also(spans, read(_FIRST_READING.spaced_too))
+    if _ADDED_NAME.search(text):
+        if _ADDED_AS_ONE_WORD.search(text):
+            spans = _also(spans, read(_FULL_READING.one_word))
+        if _FULL_READING.spaced_name.search(text):
+            spans = _also(spans, read(_FULL_READING.spaced_too))
+    return spans
+
+
+# A "_" or "-" in a name as Markdown writes it, ``private\_key``: the rules for pairs see only ``_key``, behind the
+# backslash.
+_MARKDOWN_MARK = re.compile(r"(?<=\w)\\+[_-](?=\w)")
+
+
+def _read_text(text, spans_of):
+    """What to hide of a body, a record or a string in one that is no form: what ``_read_each_way`` finds in it, and
+    in the same text without the backslashes Markdown puts in a name. That adds to the rest as well, and is left out
+    where it cannot find anything."""
+    spans = _read_each_way(text, spans_of)
+    if not _MARKDOWN_MARK.search(text):
+        return spans
+    plain = _MARKDOWN_MARK.sub(lambda mark: mark.group()[-1], text)
+    if not _FULL_READING.spaced_too.word.search(plain):
+        return spans
+    return _also(spans, _as_written(_read_each_way(plain, spans_of), text, _MARKDOWN_MARK))
 
 
 def sensitive(name):
     """True when a field's name says it holds a secret."""
     if not isinstance(name, str):
         return False
+    names = _NAMES.get()
     text = name.lower().replace("-", "_")
-    if _NAMES.get().spaced:
+    if names.spaced:
         text = re.sub(_SPACES, "_", text)
-    return any(part in text for part in SENSITIVE_PARTS)
+    return any(part in text for part in names.parts)
 
 
 def _query_spans(text):
@@ -504,7 +571,7 @@ def _mask_query(text, start=0, end=None):
     those of the parameters of the links in it, and what is sensitive in the JSON it holds, written out or
     percent-encoded."""
     end = len(text) if end is None else end
-    return _replaced(text, _read_twice(text, lambda given: _query_text_spans(given, start, end)))
+    return _replaced(text, _read_each_way(text, lambda given: _query_text_spans(given, start, end)))
 
 
 def _query_text_spans(text, start, end):
@@ -1570,6 +1637,144 @@ def _string_spans(text, deep=1, cut=True, encoded=True):
     return _also(spans, _encoded_spans(text, deep)) if encoded else spans
 
 
+# A private key block, as PEM, OpenSSH, PGP and ssh.com write one, is found by its marker lines, whatever name it stands
+# under. A dash or a space of such a line may reach us percent-encoded (more than once), as a JSON escape or as a
+# character reference, and a space as a form's "+". Every count in a marker line is fixed or bounded: an open one is
+# quadratic on a long run of dashes or backslashes.
+_DASH = r"(?:-|\\-|%(?:25){0,8}2[Dd]|\\{1,300}u002[Dd]|&#(?:0{0,8}45|[xX]0{0,8}2[Dd]);)"
+_GAP = r"(?:[ \t+]|%(?:25){0,8}(?:20|2[Bb])|\\{1,300}u0020|&#(?:0{0,8}32|[xX]0{0,8}20);)"
+# Five dashes (RFC 7468), or ssh.com's four and a space.
+_KEY_LINE = re.compile(r"(?:%(d)s{5}|%(d)s{4}%(g)s)(?:(?P<begin>BEGIN)|END)%(g)s(?:[A-Z0-9]{1,20}%(g)s){0,4}"
+                       r"PRIVATE%(g)sKEY(?:%(g)sBLOCK)?(?:%(d)s{5}|%(g)s%(d)s{4})" % {"d": _DASH, "g": _GAP})
+# Where the value that carries a block can end: a string's quote, an element's closing tag, the next parameter of a
+# form ("&" that begins no character reference). The base64 of a key holds none of them, its header lines can.
+_KEY_VALUE_STOP = re.compile(r'(?P<quote>")|(?P<tag></|\]\]>)|(?P<amp>&)(?!#?\w{1,40};)')
+# What stands before a quote that opens a value.
+_KEY_OPENS = re.compile(r"(?:\A|[:,\[{(=])\s*\Z")
+# A line break or white space, however it is written. Taken out one at a time: a pattern that repeats a group over the
+# whole of a long text holds a hundred times its size in memory.
+_KEY_BREAK = re.compile(r"\s+|\++|\\[rn]?|%(?:25){0,8}(?:0[AaDd]|20)|&#(?:0{0,8}1[03]|[xX]0{0,8}[AaDd]);")
+# The header lines of a block ("Comment: ...", as PGP and ssh.com write them) hold any text. They are read by the line
+# feed that ends the BEGIN line, as it is written there; a backslash at the end of one carries it on to the next line.
+_KEY_NEWLINE = re.compile(r"[ \t]{0,100}(?:\r|\\{1,15}r|%(?:25){0,8}0[Dd]|&#(?:0{0,8}13|[xX]0{0,8}[Dd]);)?"
+                          r"(?P<feed>\n|\\{1,15}n|%(?:25){0,8}0[Aa]|&#(?:0{0,8}10|[xX]0{0,8}[Aa]);)")
+_KEY_HEADER = re.compile(r"[ \t+]{0,100}[A-Za-z][A-Za-z0-9-]{0,63}(?::|%(?:25){0,8}3[Aa])")
+_KEY_CONTINUES = re.compile(r"(?:\\|%(?:25){0,8}5[Cc])(?:\r|%(?:25){0,8}0[Dd])?\Z")
+# The next parameter of a form, where white space has shown that the text may be none.
+_KEY_NEXT_FIELD = re.compile(r"&[^\s&=]{1,200}=")
+_KEY_TAG = re.compile("<(?P<name>" + _ELEMENT_NAME + r")(?=[\s/>])")
+_KEY_SPACE = re.compile(r"\s")
+
+
+def _key_carrier(text, since, start):
+    """What is seen to open before the BEGIN line at ``start``, so that its close can end a block with no END line:
+    ``(quote, closer, pair)``, the backslashes before an opening quote (None: no quote), the closing tag of an
+    element or the end of a CDATA section (None: neither), and True behind a form's ``name=``. Only ``text`` from
+    ``since`` is looked through; what opened before it is not known, which hides more."""
+    quote = closer = None
+    found = text.rfind('"', since, start)
+    if found >= 0:
+        window = text[max(since, found - 300):found]
+        slashes = len(window) - len(window.rstrip("\\"))
+        before = text[max(0, found - slashes - 20):found - slashes]
+        quote = slashes if _KEY_OPENS.search(before) else None
+    left = text.rfind("<", since, start)
+    if left >= 0:
+        opening = _KEY_TAG.match(text, left)
+        right = text.find(">", left, start)
+        if text.startswith(_CDATA, left):
+            closer = _SKIPPED[_CDATA]
+        elif opening and right >= 0 and text[right - 1] != "/":
+            closer = "</" + opening.group("name")
+    equals, amp = text.rfind("=", since, start), text.rfind("&", since, start)
+    pair = equals > amp and not _KEY_SPACE.search(text, equals + 1, start)
+    return quote, closer, pair
+
+
+def _key_headers_end(text, behind, limit):
+    """Where the header lines of a block end whose BEGIN line ends at ``behind``. One that no line feed ends is not
+    passed: the value may end in it."""
+    newline = _KEY_NEWLINE.match(text, behind)
+    if newline is None:
+        return behind
+    feed, at, continued = newline.group("feed"), newline.end(), False
+    while continued or _KEY_HEADER.match(text, at):
+        end = text.find(feed, at, limit)
+        if end < 0:
+            break
+        continued = _KEY_CONTINUES.search(text, max(at, end - 50), end) is not None
+        at = end + len(feed)
+    return at
+
+
+def _key_value_end(text, behind, limit, carrier, doubt):
+    """Where a block with no END line stops: at the first close of what ``carrier`` (see ``_key_carrier``) says was
+    opened around it, else at ``limit``. ``behind``: where its BEGIN line ends. With ``doubt``, a mark that may be text
+    of the block is no close: one in a header line, and in a text with white space an "&" before no "name="."""
+    quote, closer, pair = carrier
+    spaced, looked = False, behind
+    for stop in _KEY_VALUE_STOP.finditer(text, _key_headers_end(text, behind, limit) if doubt else behind, limit):
+        at = stop.start()
+        if stop.group("tag"):
+            after = text[at + len(closer or ""):at + len(closer or "") + 1]
+            hit = closer is not None and text.startswith(closer, at) and (
+                closer[-1] == ">" or after in ("", ">") or after.isspace())
+        elif stop.group("amp"):
+            # A form as it is sent has no white space: in a text with some, only "&name=" is surely a parameter.
+            spaced, looked = spaced or _KEY_SPACE.search(text, looked, at) is not None, at
+            hit = pair and (not doubt or not spaced or _KEY_NEXT_FIELD.match(text, at) is not None)
+        else:
+            # A quote with more backslashes than the opening one stands inside the string.
+            hit = quote is not None and not text.endswith("\\" * (quote + 1), behind, at)
+        if not hit:
+            continue
+        # A value that ends straight behind the BEGIN line: the key is sent line by line, and all of it follows.
+        if not _KEY_BREAK.sub("", text[behind:at]):
+            return limit
+        while stop.group("quote") and text[at - 1] == "\\":
+            at -= 1
+        return at
+    return limit
+
+
+def _key_block_spans(text):
+    """``(start, end)`` of every private key block in ``text``, in order, from its BEGIN line to the next END line.
+    With no END line, or another BEGIN before it, the block stops where the value that carries it is seen to end,
+    and otherwise at that END line or the end of the text: an end that is not certain hides more, never less. So the
+    text is read twice, with and without ``doubt`` (see ``_key_value_end``), and what either reading hides is hidden:
+    a block that goes on past a mark can take in the BEGIN line of another one, which by itself hides more."""
+    # Labels are in capitals (RFC 7468): most texts need no look at all.
+    if "PRIVATE" not in text:
+        return []
+    begins, ends = [], []
+    for line in _KEY_LINE.finditer(text):
+        if line.group("begin"):
+            begins.append(line.span())
+        else:
+            ends.append(line.end())
+    return _joined(_key_spans_read(text, begins, ends, False) + _key_spans_read(text, begins, ends, True))
+
+
+def _key_spans_read(text, begins, ends, doubt):
+    """One reading for ``_key_block_spans``, of the ``(start, end)`` of the BEGIN lines and the ends of the END lines."""
+    spans = []
+    done = since = at_end = 0
+    for index, (start, behind) in enumerate(begins):
+        if start < done:
+            continue
+        while at_end < len(ends) and ends[at_end] <= start:
+            at_end += 1
+        done = ends[at_end] if at_end < len(ends) else len(text)
+        if at_end == len(ends) or (index + 1 < len(begins) and begins[index + 1][0] < done):
+            # The search backwards goes on from the last one, and the one forwards never passes the next END
+            # line, so each reading walks a text of very many BEGIN lines once.
+            carrier = _key_carrier(text, since, start)
+            since = start
+            done = _key_value_end(text, behind, done, carrier, doubt)
+        spans.append((start, done))
+    return spans
+
+
 def _mask_string(text, redactor):
     """A string of a JSON document, a field's name included, ready to show."""
     # The secrets first: a link's value is cut at a space or a ``&``, and a secret that holds one
@@ -1577,7 +1782,7 @@ def _mask_string(text, redactor):
     text = redact_text(text, redactor)
     # Not _mask_query: a string is no form or URL of its own. _string_spans reads its links, the encoded
     # values in it and the JSON written out in it.
-    return _replaced(text, _read_twice(text, _string_spans))
+    return _replaced(text, _also(_read_text(text, _string_spans), _key_block_spans(text)))
 
 
 def _shown_names(value, redactor):
@@ -1595,16 +1800,44 @@ def _shown_names(value, redactor):
     return list(shown)
 
 
+def _key_lines(items):
+    """The places in a JSON list to hide whole because they are lines of a private key: those behind a BEGIN line in
+    an earlier item, up to the item with its END line. With no END line, the text items that follow a BEGIN line
+    which was the end of its item."""
+    held = set()
+    opened = alone = None  # the item of the first BEGIN with no END yet, and of the first BEGIN that ends its item
+    for place, item in enumerate(items):
+        if not isinstance(item, str):
+            if alone is not None:
+                held.update(range(alone + 1, place))
+            opened = alone = None
+            continue
+        last = None
+        for last in _KEY_LINE.finditer(item) if "PRIVATE" in item else ():
+            if opened is not None and not last.group("begin"):
+                held.update(range(opened + 1, place + 1))
+                opened = alone = None
+        if last is not None and last.group("begin"):
+            opened = place if opened is None else opened
+            if alone is None and not _KEY_BREAK.sub("", item[last.end():]):
+                alone = place
+    if alone is not None:
+        held.update(range(alone + 1, len(items)))
+    return held
+
+
 def _mask_json(value, redactor):
     """A parsed JSON value with the value of every sensitive field replaced, the value fields of an object
-    that names a sensitive setting, and in every string and field's name what ``_string_spans`` finds."""
+    that names a sensitive setting, in every string and field's name what ``_string_spans`` and
+    ``_key_block_spans`` find, and in a list the lines of a private key (``_key_lines``)."""
     if isinstance(value, dict):
         named = any(isinstance(item, str) and sensitive(item) and _NAME_FIELD.fullmatch(key)
                     for key, item in value.items())
         return {name: MASK if sensitive(key) or (named and _VALUE_FIELD.fullmatch(key)) else _mask_json(item, redactor)
                 for name, (key, item) in zip(_shown_names(value, redactor), value.items())}
     if isinstance(value, list):
-        return [_mask_json(item, redactor) for item in value]
+        held = _key_lines(value)
+        return [MASK if place in held else _mask_json(item, redactor) for place, item in enumerate(value)]
     if isinstance(value, str):
         return _mask_string(value, redactor)
     return value
@@ -1924,19 +2157,21 @@ def _mask_structured(text, redactor, content_type):
                 return redact_text(shown, redactor)
         # Not valid JSON (a template can build a near miss): the same rule on its text.
         text = redact_text(text, redactor)
-        return redact_text(_replaced(text, _read_twice(text, _near_json_spans)), redactor)
+        return redact_text(_replaced(text, _also(_read_text(text, _near_json_spans), _key_block_spans(text))), redactor)
     text = redact_text(text, redactor)
     if "x-www-form-urlencoded" in (content_type or "").lower():
-        return redact_text(_mask_query(text), redactor)
-    spans = _read_twice(text, lambda given: _plain_spans(given, first))
-    return redact_text(_replaced(text, spans), redactor)
+        spans = _read_each_way(text, lambda given: _query_text_spans(given, 0, len(given)))
+        return redact_text(_replaced(text, _also(spans, _key_block_spans(text))), redactor)
+    spans = _read_text(text, lambda given: _plain_spans(given, first))
+    return redact_text(_replaced(text, _also(spans, _key_block_spans(text))), redactor)
 
 
 def mask_text(text, redactor, content_type=""):
     """A request body or a sample record, ready to show (not yet cut): secrets replaced; the value
     of every JSON or form field, of every parameter of a link, of every "name: value" pair and XML
     attribute, and what an XML element holds, with a sensitive name replaced, and the value of every
-    JSON or XML name and value pair with such a name, in JSON strings and percent-encoded JSON too.
+    JSON or XML name and value pair with such a name, in JSON strings and percent-encoded JSON too;
+    and every private key block, under any name or none.
     Text nested too deeply to be walked is not shown at all."""
     try:
         return _mask_structured(_clean(text), redactor, content_type)
@@ -2133,7 +2368,7 @@ def _line(text, redactor):
     # Not _mask_query: a sentence has no query of its own, and its words are no pairs. The parameters of a
     # link in it are read by _link_spans and its JSON by _packed_spans.
     text = redact_text(text, redactor)
-    return truncate(_replaced(text, _read_twice(text, _line_spans)))[0]
+    return truncate(_replaced(text, _read_each_way(text, _line_spans)))[0]
 
 
 def _line_spans(text):

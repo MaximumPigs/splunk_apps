@@ -248,6 +248,26 @@ def test_hide_every_value_is_ticked_by_keyboard_and_the_result_shows_names_and_n
     page.locator(ROOT + " .rc-cancel").click()
 
 
+def test_a_private_key_is_not_shown_in_a_test_result(open_view, mock, shot):
+    marker = "mk" + secrets.token_hex(6)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-collect_url").fill("%s/echo?private_key=%s" % (mock, marker))
+    page.locator("#rc-f-collect_method").select_option("post_with_body")
+    page.locator("#rc-f-data_field").fill("body")
+    page.locator("#rc-f-collect_body").fill(json.dumps({"privateKey": marker, "region": "eu"}))
+    run_test(page)
+    shot(page, "test-run-private-key")
+    expect(page.locator(SECTION + " .rc-exchange-summary").first).to_contain_text(
+        "POST %s/echo?private_key=********" % mock)
+    record = page.locator(SECTION + " .rc-test-record")
+    expect(record).to_contain_text("********")
+    expect(record).to_contain_text("eu")
+    expect(page.locator(SECTION)).not_to_contain_text(marker)
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator(ROOT + " .rc-cancel").click()
+
+
 def test_an_answer_that_was_cut_off_says_to_check_the_api_not_the_urls_host(open_view, mock, shot):
     """The mock cannot close a connection part way, so the test endpoint's reply is scripted here, in the
     words a test run of a cut-off answer gives (tests/test_restcollector_testrun.py)."""

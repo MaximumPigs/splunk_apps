@@ -4,10 +4,12 @@ A claim in a README that a constant, a heading or a setting can contradict is pi
 changing the code without the text fails the unit stage. The Limits table reads its numbers from
 the modules (not from the README), so a changed constant fails.
 """
+import base64
 import json
 import re
 import socket
 import ssl
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -415,14 +417,15 @@ def test_the_readme_says_what_hiding_every_value_still_shows():
 
 def test_the_readme_says_a_name_written_with_a_space_is_hidden_and_what_stays_shown():
     text = " ".join(README.split())
-    assert "so do one or more spaces or tabs between the two words of `api_key`, as in `API key`" in text
+    assert ("so do one or more spaces or tabs between the two words of `api_key` or `private_key`, as in "
+            "`API key`") in text
     # What the paragraph says of each of its examples is what a test run does with it.
     nothing = testruncore.auth_core.Redactor()
     mask = testruncore.MASK
     for given, shown in (("RapidAPI key: abc", "RapidAPI key: " + mask), ("API key id: abc", "API key id: abc"),
                          ('{"API key id": "abc"}', '{"API key id": "%s"}' % mask),
                          ("API\nkey: abc", "API\nkey: abc"), ("Access key: abc", "Access key: abc"),
-                         ("Private key: abc", "Private key: abc"),
+                         ("Private key: abc", "Private key: " + mask),
                          ("see the docs for the API key: it is on page 2", "see the docs for the API key: " + mask),
                          ('<api key="abc"/>', '<api key="%s"/>' % mask),
                          ("password: abc, API key: def", "password: " + mask)):
@@ -430,3 +433,99 @@ def test_the_readme_says_a_name_written_with_a_space_is_hidden_and_what_stays_sh
     for link in ("?API+key=abc", "?API%20key=abc"):
         assert testruncore.mask_url("https://h.example/x" + link, nothing) == \
             "https://h.example/x" + link.replace("abc", mask)
+
+
+def test_the_readme_says_a_name_is_hidden_as_markdown_writes_it():
+    mask = testruncore.MASK
+    assert ("with a backslash before its `_` or `-`: `private\\_key: abc` is shown as `private\\_key: %s`" % mask
+            in " ".join(README.split()))
+    nothing = testruncore.auth_core.Redactor()
+    for mark in "_-":
+        for name in ("private", "api", "x\\_api"):
+            text = "%s\\%skey: abc" % (name, mark)
+            assert testruncore.mask_text(text, nothing) == text.replace("abc", mask)
+            assert json.loads(testruncore.mask_text(json.dumps({"note": text}), nothing)) == {
+                "note": text.replace("abc", mask)}
+
+
+def test_the_readme_lists_every_name_a_test_run_hides_a_field_by():
+    text = " ".join(README.split())
+    start = text.index("3. A field of a JSON or form-encoded body")
+    listed = text[start:text.index("(a `-` reads as `_`", start)]
+    assert re.findall(r"`([a-z_]+)`", listed) == list(testruncore.SENSITIVE_PARTS)
+    assert testruncore.mask_text('{"private_key_id": "abc"}', testruncore.auth_core.Redactor()) == \
+        '{"private_key_id": "%s"}' % testruncore.MASK
+
+
+def test_the_readme_says_how_a_private_key_block_is_hidden():
+    text = " ".join(README.split())
+    for claim in (
+            "a private key block is one `********` whatever name it stands under, or none",
+            "from its `-----BEGIN PRIVATE KEY-----` line to the next `END` line of a private key, both lines included",
+            "So are the `RSA`, `EC`, `ENCRYPTED` and `OPENSSH PRIVATE KEY` blocks, the `PGP PRIVATE KEY BLOCK` and "
+            "ssh.com's `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`",
+            "Where a JSON list holds one line of the key in each item, each of those items is `********`",
+            "Certificates and public keys are shown.",
+            "all behind the `BEGIN` line is hidden to the end of the text",
+            "outside a text that is whole JSON, when a value holds nothing behind the `BEGIN` line",
+            "A form field that holds percent-encoded JSON is hidden to the end of the field.",
+            "every text item behind one that ends in the `BEGIN` line is `********`, up to the first item that is "
+            "not text",
+            "or, in JSON, each in a field or an object of its own",
+            "URLs, headers and messages are not searched for key blocks."):
+        assert claim in text, claim
+    nothing = testruncore.auth_core.Redactor()
+    mask = testruncore.MASK
+    form = "application/x-www-form-urlencoded"
+
+    def block(label="PRIVATE KEY", end=True, dashes="-----", gap=""):
+        # Put together here: no file holds a block for secret scanning to flag.
+        lines = ["%s%sBEGIN %s%s%s" % (dashes, gap, label, gap, dashes), "MIIEv1"]
+        if end:
+            lines.append("%s%sEND %s%s%s" % (dashes, gap, label, gap, dashes))
+        return "\n".join(lines)
+
+    # One mask under any name or none, the marker lines with it.
+    for label in ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY",
+                  "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"):
+        assert testruncore.mask_text("a %s b" % block(label), nothing) == "a %s b" % mask
+    assert testruncore.mask_text(block("SSH2 ENCRYPTED PRIVATE KEY", dashes="----", gap=" "), nothing) == mask
+    assert testruncore.mask_text("pem=" + block(), nothing) == "pem=" + mask
+    # Line breaks in a JSON string, an XML element, a percent-encoded form, a list of lines.
+    assert testruncore.mask_text(json.dumps({"k": block(), "id": 5}), nothing) == '{"k": "%s", "id": 5}' % mask
+    assert testruncore.mask_text("<k>%s</k>" % block(), nothing) == "<k>%s</k>" % mask
+    assert testruncore.mask_text(urllib.parse.urlencode({"k": block(), "id": 5}), nothing, form) == "k=%s&id=5" % mask
+    assert json.loads(testruncore.mask_text(json.dumps(block().split("\n") + ["x"]), nothing)) == [mask] * 3 + ["x"]
+    for label in ("CERTIFICATE", "PUBLIC KEY"):
+        shown = "-----BEGIN %s-----\nMIIB\n-----END %s-----" % (label, label)
+        assert testruncore.mask_text(shown, nothing) == shown
+    # No END line.
+    cut = block(end=False)
+    assert testruncore.mask_text(cut + "\nid=5", nothing) == mask
+    assert testruncore.mask_text(json.dumps({"k": cut, "id": 5}), nothing) == '{"k": "%s", "id": 5}' % mask
+    assert testruncore.mask_text("<k>%s</k><id>5</id>" % cut, nothing) == "<k>%s</k><id>5</id>" % mask
+    assert testruncore.mask_text(urllib.parse.urlencode({"k": cut, "id": 5}), nothing, form) == "k=%s&id=5" % mask
+    # A value that is only the BEGIN line: what follows may be the key, unless the text is whole JSON.
+    begin = cut.split("\n")[0]
+    assert testruncore.mask_text("<k>%s</k><id>5</id>" % begin, nothing) == "<k>%s" % mask
+    assert testruncore.mask_text(urllib.parse.urlencode({"k": begin, "id": 5}), nothing, form) == "k=%s" % mask
+    assert testruncore.mask_text('{"k": "%s", "id": 5,}' % begin, nothing) == '{"k": "%s' % mask
+    assert testruncore.mask_text(json.dumps({"k": begin, "id": 5}), nothing) == '{"k": "%s", "id": 5}' % mask
+    packed = urllib.parse.urlencode({"k": json.dumps({"a": cut, "b": "c"}), "id": 5})
+    assert testruncore.mask_text(packed, nothing, form).endswith(mask + "&id=5")
+    assert "%22b%22" not in testruncore.mask_text(packed, nothing, form)
+    assert json.loads(testruncore.mask_text(json.dumps(cut.split("\n") + ["x", 1, "y"]), nothing)) == \
+        [mask] * 3 + [1, "y"]
+    # Not found.
+    encoded = base64.b64encode(block().encode()).decode()
+    assert testruncore.mask_text(encoded, nothing) == encoded
+    for shown in ("PuTTY-User-Key-File-3: ssh-rsa\nPrivate-Lines: 1\nMIIEv1", '{"kty": "RSA", "d": "MIIEv1"}'):
+        assert testruncore.mask_text(shown, nothing) == shown
+    for apart in ({"1": "MIIEv1"}, [{"line": "MIIEv1"}]):
+        given = json.dumps([{"0": begin}, apart])
+        assert "MIIEv1" in testruncore.mask_text(given, nothing)
+        assert "MIIEv1" not in testruncore.hide_text(given, nothing)
+    # URLs, headers and messages are not searched; "Hide every value" is one mask.
+    url = "https://h.example/p?k=" + urllib.parse.quote_plus(block())
+    assert testruncore.mask_url(url, nothing) == url
+    assert testruncore.hide_text(block(), nothing, "text/plain") == mask

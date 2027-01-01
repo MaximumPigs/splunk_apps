@@ -606,8 +606,11 @@ def shown_in(place, text, content_type):
 
 # A listed name with a space in it, as an API's display name is. In these two containers the name is an element's,
 # which holds no space.
-SPACED_NAMES = ("API key",)
+SPACED_NAMES = ("API key", "private key")
 ELEMENT_NAMED = ("XML text", "CDATA")
+# As Markdown writes a name, in the containers that are a text a person may have written.
+MARKDOWN_NAMES = ("private\\_key", "private\\-key", "api\\_key", "client\\_secret\\_key")
+PROSE = ("key: value", "key=value", "key: value in a JSON string")
 
 
 @pytest.mark.parametrize("writing", list(WRITINGS))
@@ -616,7 +619,8 @@ def test_a_field_hidden_by_its_name_is_hidden_however_it_is_written(monkeypatch,
     content_type, whole, cut, places = CONTAINERS[container]
     value, head, tail = WRITINGS[writing]
     excepted, reason = EXCEPTIONS.get((container, writing), ((), ""))
-    for name in tc.SENSITIVE_PARTS + (() if container in ELEMENT_NAMED else SPACED_NAMES):
+    for name in (tc.SENSITIVE_PARTS + (() if container in ELEMENT_NAMED else SPACED_NAMES)
+                 + (MARKDOWN_NAMES if container in PROSE else ())):
         text = (cut if writing == "cut off" else whole)(name, value)
         for place in places:
             read = urllib.parse.unquote if container in ENCODED else str

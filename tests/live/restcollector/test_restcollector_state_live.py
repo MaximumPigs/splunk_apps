@@ -41,13 +41,17 @@ def post(client, **body):
 
 
 def when_idle(call, timeout=120):
-    """``call()``, tried again while the endpoint answers 409 because the collector is running."""
+    """``call()``, tried again while the endpoint answers 409 because the collector is running.
+
+    The endpoint answers 409 for other refusals too (a change made since the read), which waiting
+    does not mend: those are raised at once."""
     deadline = time.time() + timeout
     while True:
         try:
             return call()
         except SplunkError as error:
-            if error.status != 409 or time.time() > deadline:
+            running = error.status == 409 and "is running now" in str(error)
+            if not running or time.time() > deadline:
                 raise
             time.sleep(5)
 
