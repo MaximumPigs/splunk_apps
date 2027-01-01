@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.44.
+Last reviewed against app version 1.1.45.
 
 
 ===============================================================================
@@ -570,12 +570,36 @@ and is the one to look for; the number is rounded to six digits, so do not searc
 for it by equality. `start=` or `end=` before a time means that option set the
 edge: check its value.
 
-**"fillcontinuous passed through N row(s) with no numeric _time"**
+**"fillcontinuous added no rows: it passed through N row(s) with no numeric _time", or "fillcontinuous passed through N row(s) with no numeric _time"**
 
-Some rows had a `_time` that was missing, empty, non-numeric or infinite. They
-are passed through untouched rather than dropped. Run `bin` or `stats` before
-the command so results are bucketed, and check for an eval that turned `_time`
-into a string.
+Some rows had no finite number in `_time`. They are passed through unchanged, after the
+other rows, rather than dropped. "added no rows" means that no row had one, so
+nothing was filled. The rest of the warning says which of these it is:
+
+- **No `_time`, an empty one, or several values in it** (left out of
+  `stats ... by`, renamed, removed, or `stats values(_time) as _time`). Keep
+  `_time` in the `stats` by list, as in `stats count by _time, host`, and rename,
+  change or remove it only after this command. A time kept under another name,
+  such as a lookup's `day` column, has to be put in `_time` before this command:
+  `eval _time=strptime(day, "%F")` for dates like `2026-01-31`. When the format does
+  not match the text, `strptime` leaves `_time` empty, which gives this warning too:
+  `fillcontinuous added no rows: it passed through 3 row(s) with no numeric _time. Each row needs one _time: keep _time in the stats by list (stats count by _time, host), rename or remove it only after this command, and check any strptime format.`
+- **`_time` is text** (made by `strftime` or `convert ctime`) **or not a finite
+  number.** Format it only after this command, or turn text that came from
+  elsewhere back into a time with `strptime` before it. A totals row labelled in
+  `_time` (`addcoltotals labelfield=_time`) is text too: add it after this
+  command. When no row has a numeric `_time`, the warning is:
+  `fillcontinuous added no rows: it passed through 3 row(s) with no numeric _time. It is text or not a finite number there: format _time only after this command, or turn text back into a time with strptime first.`
+  When other rows have a numeric `_time`, those are filled and the warning is:
+  `fillcontinuous passed through 1 row(s) with no numeric _time. It is text or not a finite number there: format _time and add totals only after this command, or turn text back into a time with strptime first.`
+- **Only some rows have no `_time`**, such as the totals row of `addcoltotals`
+  or `appendpipe`. The others are filled as usual. Add totals after this command:
+  `fillcontinuous passed through 1 row(s) with no numeric _time. Each row needs one _time value to be filled around: keep _time in every stats by list, add totals or change _time only after this command, and check any strptime format.`
+- **Some have no `_time` and others have text.** One warning gives both counts:
+  `fillcontinuous added no rows: it passed through 3 row(s) with no numeric _time: 1 without one value, 2 not a number. Keep _time in every stats by list, format it and add totals only after this command, or use strptime on text.`
+
+`fieldformat _time=...` changes only how `_time` looks, so it can come before
+this command.
 
 **Results are correct but the chart still shows gaps**
 

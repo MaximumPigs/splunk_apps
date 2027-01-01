@@ -399,6 +399,99 @@ def test_skipped_row_warning_interpolates_its_count(command):
     assert any("passed through 1 row(s)" in text for text in warnings)
 
 
+_NONE_FILLED = "fillcontinuous added no rows: it passed through %d row(s) with no numeric _time"
+_SOME_FILLED = "fillcontinuous passed through %d row(s) with no numeric _time"
+_TEXT = (". It is text or not a finite number there: format _time only after this command, "
+         "or turn text back into a time with strptime first.")
+_TEXT_SOME = (". It is text or not a finite number there: format _time and add totals only "
+              "after this command, or turn text back into a time with strptime first.")
+_MISSING_ALL = (". Each row needs one _time: keep _time in the stats by list "
+                "(stats count by _time, host), rename or remove it only after this command, "
+                "and check any strptime format.")
+_MISSING_SOME = (". Each row needs one _time value to be filled around: keep _time in every "
+                 "stats by list, add totals or change _time only after this command, and "
+                 "check any strptime format.")
+_BOTH = (": %d without one value, %d not a number. Keep _time in every stats by list, "
+         "format it and add totals only after this command, or use strptime on text.")
+
+
+def _run_over(command, records, span="1h"):
+    """The rows and the messages of one run over ``records``, grouped by host."""
+    command.fieldnames = ["host"]
+    command.span = span
+    command.prepare()
+    command._finished = True
+    return list(command.transform(iter([dict(row) for row in records]))), command.messages
+
+
+def _warned(messages):
+    return [text for level, text in messages if level == "WARN"]
+
+
+@pytest.mark.parametrize("fields,advice", [
+    # Left out of the stats by list, or renamed or removed before the command.
+    ({}, _MISSING_ALL),
+    ({"day": "2026-01-01 00:00"}, _MISSING_ALL),
+    ({"_time": ""}, _MISSING_ALL),
+    # strptime with a format that does not match the text
+    ({"day": "2026-01-01 00:00", "_time": ""}, _MISSING_ALL),
+    # stats values(_time) as _time
+    ({"_time": ["0", "7200"]}, _MISSING_ALL),
+    # strftime, convert ctime
+    ({"_time": "2026-01-01 00:00"}, _TEXT),
+    ({"_time": "inf"}, _TEXT),
+])
+def test_rows_that_all_lack_a_usable_time_say_nothing_was_added_and_what_to_do(command, fields,
+                                                                               advice):
+    records = [dict(fields, host=host, count=count) for host, count in (("A", "1"), ("B", "2"))]
+
+    rows, messages = _run_over(command, records)
+
+    assert rows == records
+    assert messages == [("WARN", _NONE_FILLED % 2 + advice)]
+
+
+@pytest.mark.parametrize("fields,advice", [
+    ({}, _MISSING_SOME),             # a totals row: addcoltotals, appendpipe
+    ({"_time": ""}, _MISSING_SOME),
+    ({"_time": "garbage"}, _TEXT_SOME),
+    # addcoltotals labelfield=_time label=Total
+    ({"_time": "Total"}, _TEXT_SOME),
+])
+def test_rows_without_a_time_beside_good_rows_are_counted_and_the_rest_filled(command, fields,
+                                                                              advice):
+    good = [{"_time": "0", "host": "A", "count": "1"}, {"_time": "7200", "host": "A", "count": "3"}]
+    bad = dict(fields, count="4")
+
+    rows, messages = _run_over(command, good + [bad])
+
+    assert len(rows) == 4 and rows[-1] == bad
+    assert messages == [
+        ("WARN", _SOME_FILLED % 1 + advice),
+        ("INFO", "fillcontinuous added 1 row(s) across 3 bucket(s) and 1 series."),
+    ]
+
+
+@pytest.mark.parametrize("good,head", [(0, _NONE_FILLED), (1, _SOME_FILLED)])
+def test_rows_with_no_time_and_rows_with_text_get_one_warning_with_both_counts(command, good,
+                                                                               head):
+    records = [{"_time": "0", "host": "A"}] * good + [
+        {"host": "A"},
+        {"_time": "2026-01-01 00:00", "host": "A"},
+        {"_time": "2026-01-01 01:00", "host": "A"},
+    ]
+
+    _, messages = _run_over(command, records)
+
+    assert _warned(messages) == [head % 3 + _BOTH % (1, 2)]
+
+
+def test_rows_that_all_have_a_time_get_no_warning(command):
+    _, messages = _run_over(command, [{"_time": "0", "host": "A"}, {"_time": "7200", "host": "A"}])
+
+    assert _warned(messages) == []
+
+
 def test_a_brace_in_the_span_does_not_crash_the_message(command):
     # Error text is rendered through str.format too, so a brace in whatever the
     # user typed would raise instead of reporting the actual problem.
