@@ -322,7 +322,7 @@ def test_one_failed_item_still_saves_the_others_and_the_range_does_not_move(env)
 
 
 def test_a_failed_item_that_indexed_a_page_saves_that_page(env):
-    transport = Transport(page_reply([{"n": 6}], "/r?c=1"), Reply(b"x", status=500), Reply(b"[]"))
+    transport = Transport(page_reply([{"n": 5}, {"n": 6}], "/r?c=1"), Reply(b"x", status=500), Reply(b"[]"))
     ok, _, store = tracked(env, transport, dict(DISCOVER, data_field="items", pagination_type="response_body",
                                                 response_attribute="next_url"))
     assert not ok and store.state('"a"') == {"top": 6}
@@ -421,12 +421,12 @@ def test_validate_input_refuses_a_bad_state_setting_naming_it():
 def test_a_failed_run_does_not_save_a_key_read_from_the_event_time(env):
     """latestTime is the end of the whole window: saved after a failure it would make the next
     run skip what the failed page never delivered. A cursor read from the records is kept."""
-    transport = Transport(page_reply([{"e": 4}], "/records?c=1"), Reply(b"x", status=500))
+    transport = Transport(page_reply([{"e": 3}, {"e": 4}], "/records?c=1"), Reply(b"x", status=500))
     ok, writer, store = tracked(env, transport, {
         "data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url",
         "state_update_expression": "latestTime=_time,top=e",
         "state_merge_expression": "top=greatest"})
-    assert not ok and len(writer.events) == 1
+    assert not ok and len(writer.events) == 2
     assert store.state() == {"top": 4}
     only_time = Transport(page_reply([{"e": 4}], "/records?c=1"), Reply(b"x", status=500))
     ok, _, store = tracked(env, only_time, {"data_field": "items", "pagination_type": "response_body",
@@ -765,3 +765,236 @@ def test_an_unremovable_marker_warns_and_never_changes_the_result(env, monkeypat
     monkeypatch.setattr(os, "remove", refuse)
     ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')))
     assert ok and "marker could not be removed" in log_text(env)
+
+
+# ------------------------------------- a failed run and the order of the records (#516)
+
+PAGED = {"data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url"}
+LAST = dict(PAGED, collect_params='[{"name":"since","value":"${state.last|default(\\"0\\")}"}]',
+            state_update_expression="last=id", state_merge_expression="last=greatest")
+NOT_SAVED = "was not saved after the failure"
+
+
+def pages_then_failure(*pages, status=500):
+    """Answers each page of ids, with a link to a next one, then fails the page after them."""
+    replies = [page_reply([{"id": value} for value in page], "/records?c=%d" % number)
+               for number, page in enumerate(pages)]
+    return Transport(*(replies + [Reply(b"x", status=status)]))
+
+
+def held_lines(env):
+    return [line for line in log_text(env).splitlines() if NOT_SAVED in line]
+
+
+def seeded(state, identity=None):
+    store = Store()
+    document = sc.encode_record(STANZA, identity, state, 1)
+    store.documents[document["_key"]] = document
+    return store
+
+
+@pytest.mark.parametrize("before", [None, 2])
+def test_newest_first_and_a_failed_page_loses_no_record(env, before):
+    store = seeded({"last": before}) if before else Store()
+    first = pages_then_failure([6, 5])
+    ok, writer, _ = tracked(env, first, LAST, store=store)
+    assert not ok and len(writer.events) == 2
+    assert store.state() == ({"last": before} if before else None) and store.saves == []
+    again = Transport(page_reply([{"id": 6}, {"id": 5}], "/records?c=1"),
+                      page_reply([{"id": 4}, {"id": 3}], "/records?c=2"),
+                      page_reply([{"id": 2}, {"id": 1}], None))
+    ok, writer, _ = tracked(env, again, LAST, store=store)
+    assert ok and since(again, 0) == str(before or 0)
+    assert [json.loads(event.data)["id"] for event in writer.events] == [6, 5, 4, 3, 2, 1]
+    assert store.state() == {"last": 6}
+
+
+@pytest.mark.parametrize("rule,pages", [
+    ("least", [[1, 2]]),                  # rising: the smaller ones came first
+    ("least", [[1], [2]]),
+    ("greatest", [[6]]),                  # one record shows no order
+    ("least", [[6]]),
+    ("greatest", [[5, 5]]),               # nor do equal values
+    ("least", [[5], [5]]),
+    ("greatest", [[1, 2], [1]]),          # the order breaks only on a later page
+    ("least", [[6, 5], [6]]),
+    ("greatest", [[5], [6], [4]]),
+    ("greatest", [[1, 2, "3"]]),          # a number, then text
+    ("greatest", [["1", "2", 3]]),
+    ("least", [["b", "a", 1]]),
+    ("greatest", [["9", "10"]]),          # text compares by code point
+])
+def test_a_failed_run_keeps_the_old_value_when_the_order_is_not_the_one_the_rule_needs(env, rule, pages):
+    store = seeded({"last": 3})
+    ok, writer, _ = tracked(env, pages_then_failure(*pages), dict(LAST, state_merge_expression="last=" + rule),
+                            store=store)
+    assert not ok and len(writer.events) == sum(len(page) for page in pages)
+    assert store.state() == {"last": 3} and store.saves == []
+    assert len(held_lines(env)) == 1
+    assert "state saved for what was indexed before the failure" not in log_text(env)
+
+
+@pytest.mark.parametrize("rule,pages,saved", [
+    ("greatest", [[1, 2]], 2),
+    ("greatest", [[1], [2]], 2),
+    ("greatest", [[1, 1], [2, 2]], 2),
+    ("greatest", [["a", "b"]], "b"),
+    ("least", [[6, 5]], 5),
+    ("least", [[6], [5]], 5),
+    ("least", [["b", "a"]], "a"),
+])
+def test_a_failed_run_still_saves_records_that_came_in_order(env, rule, pages, saved):
+    ok, _, store = tracked(env, pages_then_failure(*pages), dict(LAST, state_merge_expression="last=" + rule))
+    assert not ok and store.state() == {"last": saved}
+    assert held_lines(env) == []
+    assert "state saved for what was indexed before the failure" in log_text(env)
+
+
+class BrokenAfter(FakeWriter):
+    """The output takes ``count`` events and then fails."""
+
+    def __init__(self, count):
+        FakeWriter.__init__(self)
+        self.count = count
+
+    def write_event(self, event):
+        if len(self.events) == self.count:
+            raise OSError("sink closed")
+        FakeWriter.write_event(self, event)
+
+
+@pytest.mark.parametrize("pages", [
+    [[5], [6]],      # the only rise is in a record that was never indexed
+    [[5, 6], [1]],   # a fall read but not indexed: saving 6 would skip it
+])
+def test_a_record_that_was_read_but_not_indexed_can_break_the_order_and_never_shows_it(env, pages):
+    replies = Transport(*[page_reply([{"id": value} for value in page], "/records?c=%d" % number)
+                          for number, page in enumerate(pages)])
+    ok, writer, store = tracked(env, replies, LAST, writer=BrokenAfter(len(pages[0])))
+    assert not ok and len(writer.events) == len(pages[0])
+    assert store.saves == [] and len(held_lines(env)) == 1
+
+
+@pytest.mark.parametrize("ids,held", [([6, None, 5], True), ([5, None, 6], False),
+                                      ([6, {"a": 1}, 5], True), ([5, True, 6], False)])
+def test_a_record_without_a_usable_value_says_nothing_about_the_order(env, ids, held):
+    ok, _, store = tracked(env, pages_then_failure(ids), LAST)
+    assert not ok and (store.state() is None) == held
+    assert len(held_lines(env)) == (1 if held else 0)
+
+
+def test_a_held_key_beside_a_cursor_saves_the_cursor_and_logs_both(env):
+    transport = Transport(page_reply([{"id": 6, "c": "abc"}, {"id": 5, "c": "def"}], "/records?c=1"),
+                          Reply(b"x", status=500))
+    store = seeded({"last": 3})
+    params = dict(PAGED, state_update_expression="last=id,cursor=c,latestTime=_time",
+                  state_merge_expression="last=greatest,latestTime=greatest")
+    ok, _, _ = tracked(env, transport, params, store=store)
+    assert not ok and store.state() == {"last": 3, "cursor": "def"}
+    assert "state saved for what was indexed before the failure" in log_text(env)
+    assert len(held_lines(env)) == 1 and "state key last " in held_lines(env)[0]
+
+
+@pytest.mark.parametrize("rule,first", [("greatest", "smallest"), ("least", "largest")])
+def test_the_line_for_a_held_key_names_the_key_and_the_reason_and_no_value(env, rule, first):
+    params = dict(PAGED, state_update_expression="newest=id", state_merge_expression="newest=" + rule)
+    values = [90817, 90816] if rule == "greatest" else [90816, 90817]
+    ok, _, _ = tracked(env, pages_then_failure(values[:1], values[1:]), params)
+    assert not ok
+    (line,) = held_lines(env)
+    assert "INFO collector my_collector: state key newest was not saved after the failure: " in line
+    assert ("do not show that the API lists the %s value first, which %s needs" % (first, rule)) in line
+    assert "discovered" not in line
+    assert "9081" not in line.split("collector my_collector:")[1]
+    assert "failed on page 3" in log_text(env)
+
+
+def test_two_held_keys_have_a_line_each(env):
+    """One record shows no order for either rule."""
+    params = dict(PAGED, state_update_expression="high=id,low=id", state_merge_expression="high=greatest,low=least")
+    ok, _, store = tracked(env, pages_then_failure([6]), params)
+    assert not ok and store.saves == []
+    high, low = held_lines(env)
+    assert "state key high " in high and "the smallest value first, which greatest needs" in high
+    assert "state key low " in low and "the largest value first, which least needs" in low
+
+
+@pytest.mark.parametrize("transport", [
+    Transport(page_reply([{"id": 6}, {"id": 5}], None)),     # a run that succeeds
+    Transport(Reply(b"x", status=500)),                      # nothing was flushed
+    Transport(page_reply([{"x": 1}], "/records?c=1"), Reply(b"x", status=500)),  # no value at all
+])
+def test_a_run_that_held_nothing_back_has_no_such_line(env, transport):
+    tracked(env, transport, LAST)
+    assert held_lines(env) == []
+
+
+def test_a_run_stopped_by_splunk_part_way_holds_the_key_back_too(env):
+    fake = FakeTime()
+    # Splunk asks the input to stop while it waits to retry page 2.
+    fake.on_wait = lambda number: setattr(fake, "requested", True)
+    store = seeded({"last": 3})
+    transport = pages_then_failure([6, 5], status=503)
+    ok, writer, _ = tracked(env, transport, dict(LAST, retry_type="static", retry_limit="2"), store=store, fake=fake)
+    assert not ok and len(writer.events) == 2
+    assert "stopped: Splunk asked the input to stop" in log_text(env)
+    assert store.state() == {"last": 3} and len(held_lines(env)) == 1
+
+
+WRONG_ORDER = [("greatest", [6, 5], 6), ("least", [5, 6], 5)]
+
+
+@pytest.mark.parametrize("rule,ids,saved", WRONG_ORDER)
+@pytest.mark.parametrize("params,warning", [
+    ({}, None),
+    ({"page_limit": "1"}, "stopped after 1 page (page_limit)"),
+])
+def test_a_run_that_does_not_fail_saves_records_that_came_in_the_wrong_order(env, params, warning, rule, ids, saved):
+    transport = Transport(page_reply([{"id": value} for value in ids], "/records?c=1" if params else None))
+    ok, _, store = tracked(env, transport, dict(LAST, state_merge_expression="last=" + rule, **params))
+    assert ok and store.state() == {"last": saved} and held_lines(env) == []
+    assert warning is None or warning in log_text(env)
+
+
+@pytest.mark.parametrize("rule,ids,saved", WRONG_ORDER)
+def test_a_run_stopped_by_the_paging_time_limit_saves_records_that_came_in_the_wrong_order(env, rule, ids, saved):
+    fake = FakeTime()
+
+    class SlowPages(Transport):
+        def open(self, request, timeout=None):
+            fake.now += 700
+            return Transport.open(self, request, timeout)
+
+    transport = SlowPages(page_reply([{"id": value} for value in ids], "/records?c=1"))
+    ok, _, store = tracked(env, transport, dict(LAST, page_limit="0", state_merge_expression="last=" + rule), fake=fake)
+    assert ok and store.state() == {"last": saved} and held_lines(env) == []
+    assert "paging limit per run" in log_text(env)
+
+
+def test_a_discovered_item_that_fails_out_of_order_keeps_its_value_and_the_others_are_saved(env):
+    store = seeded({"top": 3}, '"a"')
+    transport = Transport(page_reply([{"n": 9}, {"n": 8}], "/r?c=1"), Reply(b"x", status=500),
+                          page_reply([{"n": 2}], None))
+    ok, _, _ = tracked(env, transport, dict(DISCOVER, **PAGED), store=store)
+    assert not ok and store.state('"a"') == {"top": 3} and store.state('"b"') == {"top": 2}
+    (line,) = held_lines(env)
+    assert "state key top was not saved after the failure: " in line
+
+
+def test_two_held_discovered_items_are_one_line_with_the_count(env):
+    transport = Transport(page_reply([{"n": 9}], "/r?c=1"), Reply(b"x", status=500),
+                          page_reply([{"n": 7}], "/r?c=1"), Reply(b"x", status=500))
+    ok, _, store = tracked(env, transport, dict(DISCOVER, **PAGED))
+    assert not ok and store.saves == []
+    (line,) = held_lines(env)
+    assert "was not saved after the failure for 2 discovered items: " in line
+
+
+def test_in_a_failed_discover_run_an_item_that_finished_saves_every_key(env):
+    """The README says the order is judged for each collect, not for the run."""
+    transport = Transport(page_reply([{"n": 6}, {"n": 5}], None), Reply(b"x", status=500))
+    params = dict(DISCOVER, state_update_expression="top=n,latestTime=_time",
+                  state_merge_expression="top=greatest,latestTime=greatest", **PAGED)
+    ok, _, store = tracked(env, transport, params)
+    assert not ok and store.state('"a"') == {"top": 6, "latestTime": NOW} and store.state('"b"') is None
+    assert held_lines(env) == []

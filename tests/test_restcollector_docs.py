@@ -544,3 +544,17 @@ def test_a_key_with_a_dot_in_its_name_is_explained_where_it_is_typed():
         assert "@odata.nextLink" in schema.setting(setting)["help"]
     for setting in ("data_field", "discover_data_field"):
         assert "a key with a dot in its name" in schema.setting(setting)["help"]
+
+
+def test_the_readme_spec_and_help_say_which_order_greatest_and_least_need():
+    """#516: a failed run saves such a key only for records that came in that order."""
+    readme = " ".join(README.split())
+    spec = " ".join((APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8").replace("\n*", "\n").split())
+    assert "the smallest (oldest) first for `greatest`, the largest first for `least`" in readme
+    for text in (spec, schema.setting("state_merge_expression")["help"]):
+        assert "greatest needs an API that lists the smallest (oldest) value first and least one that " \
+               "lists the largest first" in text
+    for said in ("**What a failed run does not save.**", "The example below asks for `order=asc`",
+                 "the records read before it do not show that the API lists the smallest value first",
+                 "one line per key, with the number of items when there is more than one"):
+        assert said in readme

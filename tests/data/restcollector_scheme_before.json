@@ -254,7 +254,7 @@
  [
   "state_merge_expression",
   "State merge (state_merge_expression)",
-  "How a new value replaces the old one: comma-separated key=rule with the rules greatest, least and latest_written (a key with no rule is latest_written). Default: latestTime=greatest.",
+  "How a new value replaces the old one: comma-separated key=rule with the rules greatest, least and latest_written (a key with no rule is latest_written). For a value read from the records, greatest needs an API that lists the smallest (oldest) value first and least one that lists the largest first, so that a run that fails part-way can save the key without skipping records. Default: latestTime=greatest.",
   false
  ],
  [

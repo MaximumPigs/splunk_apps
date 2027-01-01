@@ -297,6 +297,31 @@ def test_a_change_and_a_delete_are_refused_while_a_run_is_going_and_allowed_when
         when_idle(lambda: post(splunk, action="delete", collector=c.stanza))
 
 
+def test_a_run_that_fails_part_way_saves_only_a_key_whose_records_came_in_order(
+        collector, collector_log, splunk, mock_url):
+    """The mock lists the oldest first and answers ``more`` (true or false), which is no next-page
+    value, so the run indexes page 1 (ids 1 and 2) and then fails. Their epochs rose: the
+    ``greatest`` key is saved. The ``least`` key would skip whatever came after, so it is not (#516)."""
+    c = collector(collect_url="%s/records?total=5&limit=2" % mock_url, data_field="items",
+                  pagination_type="response_body", response_attribute="more", retry_type="disabled",
+                  state_tracking="true", state_update_expression="high=epoch,low=epoch",
+                  state_merge_expression="high=greatest,low=least")
+    try:
+        lines = wait_for(lambda: collector_log(c),
+                         lambda seen: any("ERROR" in line for line in seen)
+                         and any("was not saved" in line for line in seen), what="the failed run")
+        assert any("failed on page 1: response_attribute holds" in line for line in lines), lines
+        (held,) = [line for line in lines if "was not saved" in line]
+        assert held.endswith(
+            "state key low was not saved after the failure: the records read before it do not show that "
+            "the API lists the largest value first, which least needs; the saved value is left as it "
+            "was, so records may be collected again"), held
+        assert "INFO" in held
+        assert state_of(splunk, c.stanza)["records"][0]["state"] == {"high": 1700000120}
+    finally:
+        when_idle(lambda: post(splunk, action="delete", collector=c.stanza))
+
+
 STATE_REFUSED = [
     ("state placeholder with tracking off", {"collect_url": "https://example.invalid/x?a=${state.x}"},
      "collect_url", "state_tracking = true"),

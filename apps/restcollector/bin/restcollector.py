@@ -306,6 +306,9 @@ class _Tracking(object):
         # key -> how many records (the collector's, or discovered items') it
         # was not saved in because it would not fit.
         self.dropped = {}
+        # The same count for the keys a failed collect left as they were because the records
+        # did not show the order their rule needs.
+        self.held = {}
 
     def store(self):
         if self._store is None:
@@ -344,6 +347,9 @@ class _Tracking(object):
         logged and the original one goes on)."""
         for key, count in unit.observer.skipped.items():
             self.skipped[key] = self.skipped.get(key, 0) + count
+        if failed:
+            for key in unit.observer.held_back():
+                self.held[key] = self.held.get(key, 0) + 1
         observed = unit.observer.after_failure() if failed else unit.observer.flushed
         if not observed:
             return
@@ -369,6 +375,13 @@ class _Tracking(object):
             log.info("collector %s: state saved for what was indexed before the failure", self.name)
 
     def log_skipped(self):
+        for key, count in sorted(self.held.items()):
+            rule = self.settings.rules[key]
+            log.info("collector %s: state key %s was not saved after the failure%s: the records "
+                     "read before it do not show that the API lists the %s value first, which %s "
+                     "needs; the saved value is left as it was, so records may be collected again",
+                     self.name, key, " for %d discovered items" % count if count > 1 else "",
+                     statecore.LISTED_FIRST[rule], rule)
         for key, count in sorted(self.skipped.items()):
             log.warning("collector %s: state key %s: %s skipped (not text or a number, longer "
                         "than %d characters, or holding a control character)", self.name, key,
@@ -648,7 +661,10 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
 
     Events are written and flushed page by page. A failure part-way keeps the
     pages already indexed and does not move the range, so the next run covers
-    it again: a window may be repeated but is never lost.
+    it again: a window may be repeated but is never lost. A request built from
+    saved state narrows that window, which is why a failed collect saves a
+    ``greatest`` or ``least`` key only when the records showed the order the rule
+    needs (``statecore.Observer.held_back``).
 
     With a discover type the run first works out a list of items, then collects
     once per item, one after another. The range moves only when discover and
@@ -664,8 +680,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
 
     With ``state_tracking`` the run reads its saved state before sending a
     request and writes what it indexed when it ends (also after a failure part
-    way), through ``open_store()``. A state that cannot be read or written
-    fails the run and leaves the time range where it was.
+    way, less what ``statecore.Observer.after_failure`` leaves out), through
+    ``open_store()``. A state that cannot be read or written fails the run and
+    leaves the time range where it was.
     """
     name = core.display_name(stanza)
     stop = STOP if stop is None else stop

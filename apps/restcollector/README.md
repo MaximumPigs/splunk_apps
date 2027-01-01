@@ -617,8 +617,10 @@ only one page is held in memory at a time. If a request fails part-way (an HTTP
 error, a timeout, a refused URL, a response that cannot be read), the pages already
 indexed stay, the log has one `ERROR` that says which page failed (`failed on page
 2: ...`), and the time range does **not** move: the next run starts the same window
-again, so those records are indexed again, on every interval for as long as the
-failure lasts. A window may be repeated but is never lost. The end-of-run line gives the page count: `collector orders: GET 12 records,
+again. A window may be repeated but is never lost. The records already indexed are
+indexed again, on every interval for as long as the failure lasts, unless the request
+asks by `${state.<key>}`, which can ask for less than the window: see "When it is
+written" under "Saved state" for what a failed run saves. The end-of-run line gives the page count: `collector orders: GET 12 records,
 3 pages in 1.2 s` (a run of one says `1 record, 1 page`).
 
 ## Results
@@ -715,8 +717,8 @@ indexed, the key takes the value at the dotted path into the record, read as the
 record is what is indexed, so a discovered item's fields count (a discovered item without a plain
 `id` is known by its whole text, or by a hash of it when that is over 512 characters). The path `_time` is the event's
 time, which today is the end of the run for every event (see "Results"); a record field that is
-itself called `_time` cannot be reached. The default is `latestTime=_time`: the end of the last run
-that collected anything. A record without the path adds nothing. Values are text of at most 2048
+itself called `_time` cannot be reached. The default is `latestTime=_time`: the end of the last
+collect that finished with at least one record. A record without the path adds nothing. Values are text of at most 2048
 characters (no control character but tab, and no unpaired surrogate such as a JSON `\ud800` with
 no partner) or finite numbers; a boolean, object, list, longer text or text with an unpaired
 surrogate is skipped, and the run logs one warning per key with the count. A collector keeps at most
@@ -734,6 +736,11 @@ record; at the end the run's values merge into the record *as it is then*, not a
 change or delete made through the endpoint while the run was going is respected (one that lands
 between the run's last read and its write is overwritten).
 
+A key read from the records with `greatest` or `least` needs an API that lists its values in order
+over all the pages, not only inside one: the smallest (oldest) first for `greatest`, the largest
+first for `least`. A run that succeeds saves the key whatever the order was; a run that fails
+part-way does not always (see "When it is written").
+
 **Using it.** `${state.<key>}` is the saved value in the URL, parameter names and values, header
 values and the body of the collect request, the same for every page of that collect, and empty on
 the first run (`${state.cursor|default("0")}` supplies a first value). `${state}` without a key and
@@ -746,13 +753,35 @@ string in a body.
 **When it is written.** After the events it describes were handed to Splunk, and only those: the
 state is updated page by page as each page is flushed, and written when the collect ends. A run
 that failed part-way (a page that answered an error, a stop) still writes what its earlier pages
-indexed, and says so (`state saved for what was indexed before the failure`), except for a key read
-from `_time`, which is the end of the whole window and is saved only by a run that finished; the
-time range does not move, so the next run covers the window again. A run that collected nothing writes nothing.
+indexed, and says so (`state saved for what was indexed before the failure`); the time range does not
+move, so the next run covers the window again. A run that collected nothing writes nothing.
 With discover each item has its own record, keyed by its `id` when it has a plain one (text, a
 number or a boolean) and otherwise by the whole item, so an item whose other fields change keeps
 its state; items never write each other's records, and one item failing does not stop the others'
 state being saved.
+
+**What a failed run does not save.** This is judged for each collect: with discover, an item that
+finished saves all its keys, even when another item failed. For a collect that failed part-way, a key
+read from `_time` is not saved, as it is the end of the whole window. A `greatest` key is saved only if the values indexed before the failure
+rose at least once and no value read fell, and a `least` key only if they fell at least once and none
+rose. A value that changed between number and text counts as out of order, and one record, or equal
+values only, show no order. The reason: an API that lists the newest first has its highest value on
+page 1, and after saving that, a request for what comes after it would skip everything the failed
+pages held. A key that is
+not saved keeps its old value (or stays unset), and the log has one line for it: `collector orders: state key newest was not saved after the
+failure: the records read before it do not show that the API lists the smallest value first, which
+greatest needs; the saved value is left as it was, so records may be collected again` (with discover,
+one line per key, with the number of items when there is more than one). A `latest_written` key, a cursor for example, is saved
+(unless it is read from `_time`). While the failure lasts, each run that asks from the old value
+indexes the pages before it again.
+
+The app can judge only the records it read, so records can still be lost when a run fails part-way
+and what was read only happened to be in order. An API that sends the newest page first but sorts
+each page oldest first looks in order until a second page is read: a failure on page 2 saves the
+highest value of page 1, and the older pages are skipped. Do not use `greatest` with such an API (nor
+`least` with the opposite). Two records that share a value, one on each side of the page break, look
+in order too: an API that is then asked for what comes after that value never sends the second one.
+Prefer a value that is unique, such as an id.
 
 **When the store fails.** If the state cannot be read the run fails before sending any request
 (`the saved state could not be read (the KV store answered HTTP 503); nothing was collected`, or,
@@ -847,6 +876,9 @@ to spare. The endpoint treats a collector as running only while that file is the
 time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the
 input can see it: from a search head that does not run the input (a forwarder runs it), the endpoint
 cannot tell that a run is going.
+
+The example below asks for `order=asc`, the oldest first, because `newest` is kept by `greatest`: a
+run that fails part-way can then save how far it got.
 
 ```
 state_tracking = true

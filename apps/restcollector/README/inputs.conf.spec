@@ -108,7 +108,8 @@ pagination_type = none | response_body | response_header | rfc5988 | offset_limi
 * page_size: a page number and a page size are sent as parameters.
 * Each type uses only the settings below that name it; the others are ignored.
 * Events are indexed page by page. A run that fails part-way keeps the pages already
-* indexed and does not move the time range, so the next run collects them again.
+* indexed and does not move the time range, so the next run covers that range again.
+* For a request that asks by saved state, see state_merge_expression.
 
 response_attribute = <string>
 * response_body: the dotted path of the next-page value in the body (for example
@@ -262,13 +263,20 @@ state_update_expression = <string>
 * value at the dotted path in the record (for example cursor=data.next, or
 * items.0.id), read as data_field is; _time is the event's time. A record without the path adds
 * nothing. Values are text of up to 2048 characters or numbers, up to 24 keys.
-* Default: latestTime=_time (the end of the last run that collected anything).
+* Default: latestTime=_time (the end of the last collect that finished with at least one record).
 
 state_merge_expression = <string>
 * Comma-separated key=rule: how a value from this run replaces the saved one.
 * greatest and least keep the larger or smaller number (or text, by code point);
 * latest_written keeps the newest value. A key with no rule is latest_written.
 * Every key must be one of state_update_expression. Default: latestTime=greatest.
+* For a value read from the records, greatest needs an API that lists the smallest
+* (oldest) value first and least one that lists the largest first, over all pages.
+* A run that fails part-way saves a greatest or least key only if the values it
+* indexed showed that order (one record, or equal values, show none) and no value
+* it read went against it; else the key keeps its old value. A latest_written key
+* is saved. A key read from _time, whatever its rule, is not saved. With discover
+* this is judged for each item: one that finished saves all its keys.
 
 # ---------------------------------------------------------------- discover
 #

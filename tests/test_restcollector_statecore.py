@@ -124,6 +124,64 @@ def test_working_values_reach_the_state_only_after_a_flush():
     assert observer.flushed == {"latestTime": 5}  # 9 was written but never handed to Splunk
 
 
+# ------------------------------------------------- what a failed collect may save
+
+@pytest.mark.parametrize("values,greatest,least", [
+    ([1, 2, 3], True, False),
+    ([3, 2, 1], False, True),
+    ([2], False, False),
+    ([2, 2, 2], False, False),
+    ([1, 1.0], False, False),
+    ([1, 1, 2], True, False),
+    ([2, 2, 1], False, True),
+    ([1, 3, 2], False, False),
+    ([3, 1, 2], False, False),
+    (["a", "b"], True, False),
+    (["b", "a"], False, True),
+    ([1, 2, "3"], False, False),
+    ([2, 1, "0"], False, False),
+    (["1", 2, 3], False, False),
+    ([1, None, True, [1], 2], True, False),
+    ([2, None, True, [1], 1], False, True),
+])
+@pytest.mark.parametrize("pages", ["one", "a record each"])
+def test_an_ordered_key_is_saved_after_a_failure_only_when_the_records_show_its_order(values, greatest,
+                                                                                      least, pages):
+    for rule, saved in (("greatest", greatest), ("least", least)):
+        observer = sc.Observer(settings(state_update_expression="k=n", state_merge_expression="k=" + rule))
+        for value in values:
+            observer.observe({"n": value}, 1700000000)
+            if pages == "a record each":
+                observer.flush()
+        observer.flush()
+        assert observer.after_failure() == ({"k": observer.flushed["k"]} if saved else {}), rule
+        assert observer.held_back() == ([] if saved else ["k"]), rule
+
+
+def test_a_cursor_and_the_event_time_are_not_held_back():
+    observer = sc.Observer(settings(state_update_expression="c=n,latestTime=_time"))
+    observer.observe({"n": 6}, 10)
+    observer.observe({"n": 5}, 10)
+    observer.flush()
+    assert observer.after_failure() == {"c": 5} and observer.held_back() == []
+
+
+@pytest.mark.parametrize("values", [["c1"], ["c1", "c1"]])
+def test_a_latest_written_key_needs_no_order_to_be_saved_after_a_failure(values):
+    """One record, or equal values, show no order; that holds back only greatest and least."""
+    observer = sc.Observer(settings(state_update_expression="c=n"))
+    for value in values:
+        observer.observe({"n": value}, 10)
+    observer.flush()
+    assert observer.held_back() == [] and observer.after_failure() == {"c": "c1"}
+
+
+def test_nothing_is_held_back_before_the_first_flush():
+    observer = sc.Observer(settings(state_update_expression="k=n", state_merge_expression="k=greatest"))
+    observer.observe({"n": 6}, 1)
+    assert observer.held_back() == [] and observer.after_failure() == {}
+
+
 # ------------------------------------------------------------------- merge
 
 @pytest.mark.parametrize("rule,old,new,expected", [
