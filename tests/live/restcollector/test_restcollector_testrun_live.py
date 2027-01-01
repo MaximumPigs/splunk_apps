@@ -438,3 +438,22 @@ def test_a_private_key_is_hidden_by_its_name(mock_url, splunk):
     assert json.loads(sent["request"]["body"]) == shown, sent["request"]
     assert listed in answer["records"][0]["text"] and MASK in answer["records"][0]["text"], answer["records"]
     assert marker not in json.dumps(answer)
+
+
+def test_a_private_key_block_is_hidden_under_any_name(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcpkey")
+    listed = new_name("rcakey")  # behind the cut block: it shows that only the rest of that value is hidden
+    # Put together here: no file holds a block for secret scanning to flag.
+    begin, end = ("%s%s PRIVATE KEY%s" % ("-" * 5, word, "-" * 5) for word in ("BEGIN", "END"))
+    body = {"pem": "\n".join((begin, marker, end)), "note": "\n".join((begin, marker)), "access_key": listed}
+    shown = {"pem": MASK, "note": MASK, "access_key": listed}
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "body",
+        "collect_body": json.dumps(body)})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert json.loads(sent["request"]["body"]) == shown, sent["request"]
+    # The record is the body the API received, as one string of JSON.
+    assert json.loads(json.loads(answer["records"][0]["text"])) == shown, answer["records"]
+    assert marker not in json.dumps(answer) and "PRIVATE KEY" not in json.dumps(answer)

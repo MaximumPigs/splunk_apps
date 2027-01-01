@@ -1154,12 +1154,25 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    Markdown writes it, with a backslash before its `_` or `-`: `private\_key: abc` is shown as
    `private\_key: ********`.
 
-   A private key in PEM form is several lines. Under a listed name it is hidden whole where the lines
-   are one value: a JSON string, an XML element, the value of a name and value pair, or text in quotes.
-   Not in plain text without quotes: of `private_key=-----BEGIN PRIVATE KEY-----` only `-----BEGIN` is
-   hidden, and of `private_key: -----BEGIN PRIVATE KEY-----` only that first line, so the key's lines
-   are shown, as is a key with no listed name before it. Tick **Hide every value** for an API that
-   answers like that.
+   In a sample record and a request body, a private key block is one `********` whatever name it stands
+   under, or none: from its `-----BEGIN PRIVATE KEY-----` line to the next `END` line of a private key, both lines
+   included. So are the `RSA`, `EC`, `ENCRYPTED` and `OPENSSH PRIVATE KEY` blocks, the `PGP PRIVATE KEY BLOCK` and
+   ssh.com's `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`. The block's line breaks may be real ones or written as
+   `\n` in a JSON string, and it may stand in an XML element or be percent-encoded in a form. Where a JSON list
+   holds one line of the key in each item, each of those items is `********`. Certificates and public keys are
+   shown.
+
+   With no `END` line (an answer cut short, say), all behind the `BEGIN` line is hidden to the end of the text.
+   Inside a JSON string, an XML element or a form field, it is hidden to the end of that value only, so the other
+   fields can still be read; where it is not certain that the value ends, the rest of the text is hidden. So it is,
+   outside a text that is whole JSON, when a value holds nothing behind the `BEGIN` line, since the key may follow
+   it line by line. A form field that holds percent-encoded JSON is hidden to the end of the field. In a JSON list,
+   every text item behind one that ends in the `BEGIN` line is `********`, up to the first item that is not text.
+
+   Not found this way: a key written as base64 or hex of the whole block, a key with no `BEGIN` line (a PuTTY
+   file, a JSON Web Key) and a key whose lines arrive as separate records or, in JSON, each in a field or an
+   object of its own. Tick **Hide every value** for an API that answers like that. URLs, headers and messages
+   are not searched for key blocks.
 
    A list or an object behind such a name is hidden whole, also as Python, JavaScript or Java writes one:
    `{'token': {'a': b'x', 'b': 'y'}, 'user': 'bob'}` is shown as `{'token': ********, 'user': 'bob'}`,
@@ -1359,7 +1372,8 @@ then shown as "Hide every value" (below) says in place of rules 2 and 3:
    would hold. A body that is not text shows only its size, and one nested too deeply to be checked
    is not shown.
 
-**Hide every value.** The rules above find a secret by its value or its field's name, so an API that writes
+**Hide every value.** The rules above find a secret by its value, its field's name or, a private key, the
+line that begins it, so an API that writes
 one in a way they do not read shows it. **Hide every value** on the collector form (`hide_values` on the
 endpoint) does not depend on recognising one: a result made with it shows names, and the lists and objects of
 JSON, with `********` for values.
