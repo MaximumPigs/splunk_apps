@@ -1965,9 +1965,105 @@ def test_rows_without_a_numeric_time_come_after_the_sorted_rows_unchanged(splunk
     # Still without a numeric _time: not given a bucket on the way through.
     assert not any(r.get("epoch", "").isdigit() for r in passed), rows
     # And the person is told, with what to do about it.
-    texts = " ".join(m.get("text", "") for m in body.get("messages", []))
-    assert "passed through 2 row(s) with no numeric _time" in texts, body
-    assert "run bin or stats before this command" in texts, body
+    advice = (
+        "Each row needs one _time value to be filled around: keep _time in every stats by "
+        "list, add totals or change _time only after this command, and check any strptime "
+        "format."
+        if bad_time == "null()" else
+        "It is text or not a finite number there: format _time and add totals only after "
+        "this command, or turn text back into a time with strptime first.")
+    assert _warnings(body) == [
+        "fillcontinuous passed through 2 row(s) with no numeric _time. " + advice], body
+
+
+# Three events two hours apart on one host, binned: the search before stats.
+_HOURLY = (
+    "| makeresults count=3 | streamstats count as n "
+    '| eval _time=%d + (n-1)*7200, host="web01" | bin _time span=1h ' % T0)
+_FILL = "| fillcontinuous span=1h by host "
+
+_NONE_FILLED = "fillcontinuous added no rows: it passed through %d row(s) with no numeric _time"
+_MISSING = (
+    ". Each row needs one _time: keep _time in the stats by list (stats count by _time, host), "
+    "rename or remove it only after this command, and check any strptime format.")
+_AS_TEXT = (
+    ". It is text or not a finite number there: format _time only after this command, or turn "
+    "text back into a time with strptime first.")
+_BOTH = (
+    ": %d without one value, %d not a number. Keep _time in every stats by list, format it and "
+    "add totals only after this command, or use strptime on text.")
+
+
+def _warnings(body):
+    return [m.get("text", "") for m in body.get("messages", [])
+            if m.get("type") == "WARN" and "_time" in m.get("text", "")]
+
+
+@pytest.mark.parametrize("before,count,advice", [
+    ("| stats count by host ", 1, _MISSING),
+    ("| stats count by _time host | rename _time as day ", 3, _MISSING),
+    ('| eval _time="" | table _time host ', 3, _MISSING),
+    ("| stats values(_time) as _time count by host ", 1, _MISSING),
+    # The advice for text, followed with a format that does not match.
+    ('| eval day=strftime(_time, "%F %H:%M") | stats count by day host '
+     '| eval _time=strptime(day, "%F %H:%M:%S") ', 3, _MISSING),
+    ('| eval _time=strftime(_time, "%F %H:00") | stats count by _time host ', 3, _AS_TEXT),
+    ('| eval _time=strftime(_time, "%F %H:00") | stats count by _time host | addcoltotals ',
+     4, _BOTH % (1, 3)),
+], ids=["left-out-of-by", "renamed", "empty", "several-values", "strptime-format", "strftime",
+        "text-and-totals"])
+def test_rows_that_all_lack_a_usable_time_come_back_with_the_fix_named(splunk, before, count,
+                                                                       advice):
+    given = _run(splunk, _HOURLY + before)
+    body = _run(splunk, _HOURLY + before + _FILL)
+
+    assert len(body.get("results", [])) == count, body
+    assert body["results"] == given["results"]
+    assert _warnings(body) == [_NONE_FILLED % count + advice], body
+
+
+_SOME_FILLED = "fillcontinuous passed through 1 row(s) with no numeric _time"
+
+
+@pytest.mark.parametrize("totals,advice", [
+    ("| addcoltotals ",
+     ". Each row needs one _time value to be filled around: keep _time in every stats by "
+     "list, add totals or change _time only after this command, and check any strptime "
+     "format."),
+    ("| appendpipe [stats sum(count) as count by host] ",
+     ". Each row needs one _time value to be filled around: keep _time in every stats by "
+     "list, add totals or change _time only after this command, and check any strptime "
+     "format."),
+    ("| addcoltotals labelfield=_time label=Total ",
+     ". It is text or not a finite number there: format _time and add totals only after "
+     "this command, or turn text back into a time with strptime first."),
+], ids=["addcoltotals", "appendpipe", "labelled"])
+def test_a_totals_row_before_the_command_is_passed_through_and_the_rest_filled(splunk, totals,
+                                                                               advice):
+    body = _run(splunk, _HOURLY + "| stats count by _time host " + totals + _FILL)
+
+    rows = body.get("results", [])
+    assert [r["count"] for r in rows] == ["1", "0", "1", "0", "1", "3"], body
+    assert _warnings(body) == [_SOME_FILLED + advice], body
+
+
+@pytest.mark.parametrize("spl", [
+    "| stats count by _time host " + _FILL,
+    "| stats count by _time host " + _FILL + '| eval _time=strftime(_time, "%F %H:00") ',
+    "| stats count by _time host " + _FILL + "| rename _time as day ",
+    '| eval day=strftime(_time, "%F %H:%M") | stats count by day host '
+    '| eval _time=strptime(day, "%F %H:%M") ' + _FILL,
+    "| stats count by _time host " + _FILL + "| addcoltotals ",
+    "| stats count by _time host " + _FILL + "| addcoltotals labelfield=_time label=Total ",
+], ids=["time-in-by", "formatted-after", "renamed-after", "strptime", "totals-after",
+        "labelled-totals-after"])
+def test_following_the_advice_for_rows_without_a_time_fills_the_gaps(splunk, spl):
+    body = _run(splunk, _HOURLY + spl)
+
+    rows = [r for r in body.get("results", []) if r.get("host") == "web01"]
+    assert len(rows) == 5, body
+    assert [r["count"] for r in rows] == ["1", "0", "1", "0", "1"], body
+    assert _warnings(body) == [], body
 
 
 def _texts(body):

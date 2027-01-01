@@ -61,6 +61,7 @@ from fillcontinuous_core import (  # noqa: E402
     is_search_bound,
     mark_empty_values,
     no_group_field_message,
+    no_time_message,
     off_grid_message,
     one_bucket_note,
     parse_field_list,
@@ -507,11 +508,9 @@ class FillContinuousCommand(EventingCommand):
             self.write_info("{}", note(name))
 
         if result.skipped_count:
-            self.write_warning(
-                "fillcontinuous passed through {} row(s) with no numeric _time; "
-                "run bin or stats before this command so results are bucketed.",
-                result.skipped_count,
-            )
+            # No series: no row had a usable time, so nothing was filled.
+            self.write_warning("{}", no_time_message(
+                result.skipped_count, result.undated_count, not result.series_count))
 
         if result.off_grid_count:
             # Rows are unchanged; the filled ones just cannot line up with real

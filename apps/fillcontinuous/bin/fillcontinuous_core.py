@@ -214,11 +214,12 @@ class ClockSpan(float):
 FillResult = collections.namedtuple(
     "FillResult",
     ["records", "span", "bucket_count", "series_count", "filled_count", "skipped_count",
-     "off_grid_count", "off_grid_pair"],
+     "off_grid_count", "off_grid_pair", "undated_count"],
     # No off-grid gaps: the rows were already on the span's grid, as before.
     # For a CalendarSpan the count is of real times that begin no bucket, and
-    # the pair holds only the first of them.
-    defaults=(0, None),
+    # the pair holds only the first of them. undated_count is the part of
+    # skipped_count with no single _time value at all (see _is_undated).
+    defaults=(0, None, 0),
 )
 
 
@@ -695,6 +696,52 @@ def one_bucket_note(all_time=False):
         "time bucket, so no span could be worked out. To add buckets before or "
         "after it, give span= with start= or end=%s."
         % (" in epoch seconds" if all_time else "")
+    )
+
+
+def no_time_message(skipped, undated, nothing_filled):
+    """The warning for the rows passed through for having no numeric _time.
+
+    ``undated`` of the ``skipped`` rows have no single ``_time`` value; the rest
+    hold text, or a number that is not finite. ``nothing_filled`` says that no
+    row had a usable time, so the whole search came back as it went in. The two
+    causes need different fixes. Totals are spoken of only when some rows were
+    usable or both causes are present. strptime gives no value at all when its
+    format does not match, so whoever follows the advice for text with a wrong
+    format meets the advice for a missing _time next: it names the format too.
+    """
+    head = (
+        "fillcontinuous added no rows: it passed through %d row(s) with no numeric _time"
+        % skipped if nothing_filled else
+        "fillcontinuous passed through %d row(s) with no numeric _time" % skipped
+    )
+    if not undated:
+        if nothing_filled:
+            return (
+                "%s. It is text or not a finite number there: format _time only after this "
+                "command, or turn text back into a time with strptime first." % head
+            )
+        # A totals row labelled in _time (addcoltotals labelfield=_time) is text too.
+        return (
+            "%s. It is text or not a finite number there: format _time and add totals only "
+            "after this command, or turn text back into a time with strptime first." % head
+        )
+    if undated < skipped:
+        return (
+            "%s: %d without one value, %d not a number. Keep _time in every stats by "
+            "list, format it and add totals only after this command, or use strptime on "
+            "text." % (head, undated, skipped - undated)
+        )
+    if nothing_filled:
+        return (
+            "%s. Each row needs one _time: keep _time in the stats by list (stats count "
+            "by _time, host), rename or remove it only after this command, and check any "
+            "strptime format." % head
+        )
+    return (
+        "%s. Each row needs one _time value to be filled around: keep _time in every "
+        "stats by list, add totals or change _time only after this command, and check any "
+        "strptime format." % head
     )
 
 
@@ -2283,6 +2330,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     originals = []
     passthrough = []
+    undated_count = 0
     observed_times = set()
     occupied = set()
     series_order = []
@@ -2306,6 +2354,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         moment = _to_epoch(record.get("_time"))
         if moment is None:
             passthrough.append(record)
+            undated_count += _is_undated(record.get("_time"))
             continue
 
         key = tuple(_series_value(record.get(field)) for field in group_fields)
@@ -2342,7 +2391,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         )
 
     if not originals:
-        return FillResult(list(passthrough), span, 0, 0, 0, len(passthrough))
+        return FillResult(list(passthrough), span, 0, 0, 0, len(passthrough),
+                          undated_count=undated_count)
 
     check_group_fields_present(group_fields, group_seen, value_fields)
 
@@ -2479,6 +2529,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         skipped_count=len(passthrough),
         off_grid_count=off_grid_count,
         off_grid_pair=off_grid_pair,
+        undated_count=undated_count,
     )
 
 
@@ -2507,6 +2558,17 @@ def _to_epoch(value):
     if not math.isfinite(moment):
         return None
     return moment
+
+
+def _is_undated(value):
+    """Whether a _time that is no number is also not one piece of text.
+
+    Absent, blank, or several values (stats values(_time) as _time): formatting
+    later, the advice for text, would not help any of these.
+    """
+    if value is None or isinstance(value, (list, tuple)):
+        return True
+    return not str(value).strip()
 
 
 def _quantise(moment):

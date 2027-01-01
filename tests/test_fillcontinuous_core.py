@@ -56,6 +56,7 @@ from fillcontinuous_core import (
     shown,
     span_text,
     split_field_token,
+    no_time_message,
     too_many_buckets_message,
     unquoted,
 )
@@ -4787,3 +4788,58 @@ def test_the_real_time_notes_say_which_end_fell_back_and_why():
     assert end == ("fillcontinuous end=latest: a real-time search gives the command no "
                    "latest time, so filling ends at the last bucket with data.")
     assert max(len(start.encode("utf-8")), len(end.encode("utf-8"))) < 256
+
+
+@pytest.mark.parametrize("record", [
+    {}, {"_time": None}, {"_time": ""}, {"_time": "  "}, {"_time": []},
+    {"_time": ["0", "7200"]}, {"_time": ("0", "7200")},
+])
+@pytest.mark.parametrize("good", [0, 1])
+def test_a_row_without_one_time_value_is_counted_as_undated(record, good):
+    rows = [{"_time": "0", "host": "A"}] * good + [dict(record, host="B")]
+
+    result = fill(rows, ["host"], span=100)
+
+    assert (result.skipped_count, result.undated_count) == (1, 1)
+
+
+@pytest.mark.parametrize("value", [
+    "x", "2026-01-01 00:00", "inf", "-inf", "nan", "1e400", float("inf"), True,
+])
+@pytest.mark.parametrize("good", [0, 1])
+def test_a_row_whose_time_is_not_a_finite_number_is_not_undated(value, good):
+    rows = [{"_time": "0", "host": "A"}] * good + [{"_time": value, "host": "B"}]
+
+    result = fill(rows, ["host"], span=100)
+
+    assert (result.skipped_count, result.undated_count) == (1, 0)
+
+
+def test_undated_rows_are_counted_apart_from_the_rows_with_text():
+    rows = [{"host": "A"}, {"_time": "", "host": "A"}, {"_time": "noon", "host": "A"}]
+
+    result = fill(rows, ["host"], span=100)
+
+    assert (result.skipped_count, result.undated_count) == (3, 2)
+
+
+@pytest.mark.parametrize("skipped", [1, 10 ** 9])
+@pytest.mark.parametrize("undated_of", [lambda n: 0, lambda n: n // 2, lambda n: n])
+@pytest.mark.parametrize("nothing_filled", [False, True])
+def test_every_warning_for_rows_without_a_time_is_shown_whole(skipped, undated_of, nothing_filled):
+    """splunkd cuts a message at 255 bytes, and the advice is at the end."""
+    undated = undated_of(skipped)
+
+    text = no_time_message(skipped, undated, nothing_filled)
+
+    assert len(text.encode("utf-8")) < 256, len(text)
+    assert text.startswith("fillcontinuous ")
+    assert "%d row(s) with no numeric _time" % skipped in text
+    assert ("added no rows" in text) is nothing_filled
+    assert text.endswith(
+        "with strptime first." if not undated else
+        "or use strptime on text." if undated < skipped else
+        "and check any strptime format.")
+    # The old advice, which the person has usually followed already.
+    assert not re.search(r"\brun (bin|stats)\b|\bbin\b", text)
+    assert ("without one value" in text) is (0 < undated < skipped)

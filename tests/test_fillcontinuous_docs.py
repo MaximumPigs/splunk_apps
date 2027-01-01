@@ -441,3 +441,20 @@ def test_the_published_texts_say_a_running_search_shows_no_added_rows(path, head
                  "Once you stop the search, the added rows and the `marker` column are there",
                  "use an ordinary time range, such as the last 5 minutes, and give the panel a refresh interval"):
         assert said in section, (path, said)
+
+
+@pytest.mark.parametrize("path", [
+    ("apps", "fillcontinuous", "README.md"),
+    ("splunkbase", "fillcontinuous", "listing.md"),
+])
+def test_the_warnings_for_rows_without_a_time_are_quoted_as_the_command_writes_them(path):
+    from fillcontinuous_core import no_time_message
+
+    text = _flat(path)
+    for skipped, undated, nothing_filled in [
+            (3, 3, True), (3, 0, True), (3, 1, True), (1, 1, False), (1, 0, False)]:
+        assert no_time_message(skipped, undated, nothing_filled) in text, (path, undated, nothing_filled)
+    assert "stats count by _time, host" in text
+    assert "`strptime` leaves `_time` empty, which gives this warning too" in text
+    assert "bin or stats before this command" not in text
+    assert "Run `bin` or `stats`" not in text
