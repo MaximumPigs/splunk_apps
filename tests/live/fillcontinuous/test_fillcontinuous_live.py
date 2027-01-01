@@ -2065,8 +2065,10 @@ def _warnings(body):
     ('| eval _time=strftime(_time, "%F %H:00") | stats count by _time host ', 3, _AS_TEXT),
     ('| eval _time=strftime(_time, "%F %H:00") | stats count by _time host | addcoltotals ',
      4, _BOTH % (1, 3)),
+    # Python's float() reads 2026_01_01_11 as a number; Splunk does not. The hour keeps three rows.
+    ('| eval _time=strftime(_time, "%Y_%m_%d_%H") | stats count by _time host ', 3, _AS_TEXT),
 ], ids=["left-out-of-by", "renamed", "empty", "several-values", "strptime-format", "strftime",
-        "text-and-totals"])
+        "text-and-totals", "strftime-underscores"])
 def test_rows_that_all_lack_a_usable_time_come_back_with_the_fix_named(splunk, before, count,
                                                                        advice):
     given = _run(splunk, _HOURLY + before)

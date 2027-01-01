@@ -883,6 +883,44 @@ def test_fill_passes_through_rows_without_a_usable_time():
     assert len(result.records) == 3 + 2      # 3 buckets, plus the 2 passed through
 
 
+@pytest.mark.parametrize("span", [None, 86400])
+@pytest.mark.parametrize("times", [
+    ("2026_01_02", "2026_01_03", "2026_01_04"),      # strftime %Y_%m_%d
+    ("12_30", "14_30", "16_30"),                     # strftime %H_%M
+    ("1_767_225_600", "1_767_398_400", "1_767_484_800"),
+    (" 2026_01_02 ", "2026_01_03", "2026_01_04"),
+])
+def test_fill_takes_a_time_holding_an_underscore_as_text(times, span):
+    # float() reads 2026_01_02 as 20260102, a moment in August 1970; Splunk does not.
+    records = [_record(when, host, "x", 1) for when, host in zip(times, ("A", "B", "A"))]
+
+    result = fill(records, ["host"], span=span)
+
+    assert (result.filled_count, result.skipped_count) == (0, 3)
+    assert result.records == records
+
+
+def test_one_underscore_date_among_epoch_rows_adds_nothing_of_its_own():
+    day, first = 86400, 1767225600
+    text = _record("2026_01_03", "A", "x", 9)
+
+    result = fill([_record(first, "A", "x", 1), text, _record(first + 2 * day, "A", "x", 3)],
+                  ["host"], span=day)
+
+    # Counts first: read as a number, the date adds some 20,000 rows.
+    assert (result.filled_count, result.skipped_count) == (1, 1)
+    assert [row["_time"] for row in result.records] == [
+        str(first), str(first + day), str(first + 2 * day), "2026_01_03"]
+    assert result.records[-1] == text
+
+
+@pytest.mark.parametrize("value", ["1767225600", "+10", " 10 ", "1e3", "20260102"])
+def test_fill_still_takes_the_other_forms_of_a_number_as_a_time(value):
+    result = fill([_record(value, "A", "x", 1)], ["host"], span=1)
+
+    assert result.skipped_count == 0
+
+
 def test_fill_returns_only_passthrough_when_nothing_is_timestamped():
     orphan = {"host": "A"}
     result = fill([orphan], ["host"], span=100)
@@ -2004,6 +2042,13 @@ def test_parse_limit_accepts_what_the_sdk_validator_accepted():
     for value, expected in [("1", 1), ("100000", 100000), (" 10 ", 10),
                             ("+10", 10), ("1_0", 10), (10, 10)]:
         assert parse_limit("maxbuckets", value, 100000) == expected
+    assert parse_limit("maxrows", "1_0", 500000) == 10
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+def test_parse_range_bound_still_takes_an_underscore(name):
+    # Only _time reads an underscore as text: the options keep what the SDK validator took.
+    assert parse_range_bound(name, "1_0") == 10.0
 
 
 @pytest.mark.parametrize("value", [0, -5, 100001, 10 ** 9])

@@ -440,6 +440,8 @@ def _warned(messages):
     # strftime, convert ctime
     ({"_time": "2026-01-01 00:00"}, _TEXT),
     ({"_time": "inf"}, _TEXT),
+    # strftime with underscores, which float() alone would read as a number
+    ({"_time": "2026_01_02"}, _TEXT),
 ])
 def test_rows_that_all_lack_a_usable_time_say_nothing_was_added_and_what_to_do(command, fields,
                                                                                advice):
@@ -455,6 +457,7 @@ def test_rows_that_all_lack_a_usable_time_say_nothing_was_added_and_what_to_do(c
     ({}, _MISSING_SOME),             # a totals row: addcoltotals, appendpipe
     ({"_time": ""}, _MISSING_SOME),
     ({"_time": "garbage"}, _TEXT_SOME),
+    ({"_time": "2026_01_02"}, _TEXT_SOME),
     # addcoltotals labelfield=_time label=Total
     ({"_time": "Total"}, _TEXT_SOME),
 ])

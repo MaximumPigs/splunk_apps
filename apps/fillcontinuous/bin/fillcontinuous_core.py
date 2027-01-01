@@ -2603,7 +2603,9 @@ def _to_epoch(value):
         moment = float(value)
     else:
         text = str(value).strip()
-        if not text:
+        # float() allows an underscore between digits and Splunk does not, so
+        # strftime's 2026_01_02 would be taken for 20260102 seconds.
+        if "_" in text:
             return None
         try:
             moment = float(text)

@@ -591,6 +591,13 @@ them too.
     `fillcontinuous added no rows: it passed through 3 row(s) with no numeric _time. It is text or not a finite number there: format _time only after this command, or turn text back into a time with strptime first.`
     When other rows have a numeric `_time`, those are filled and the warning is:
     `fillcontinuous passed through 1 row(s) with no numeric _time. It is text or not a finite number there: format _time and add totals only after this command, or turn text back into a time with strptime first.`
+    From 1.1.49 any value with an underscore counts as text, such as the date
+    `2026_01_02` (turn it back with `strptime(_time, "%Y_%m_%d")`) or
+    `1_767_225_600`. Before, both were read as numbers, so rows added around such
+    a date were at wrong times. A date in digits only is still read as epoch seconds, as the two
+    cannot be told apart: `20260102` is taken for a moment on 23 August 1970 (UTC),
+    and no warning calls it text. Turn it back with `strptime(_time, "%Y%m%d")`
+    before this command.
   - **Only some rows have no `_time`**, such as the totals row of `addcoltotals`
     or `appendpipe`. The others are filled as usual. Add totals after this command:
     `fillcontinuous passed through 1 row(s) with no numeric _time. Each row needs one _time value to be filled around: keep _time in every stats by list, add totals or change _time only after this command, and check any strptime format.`
