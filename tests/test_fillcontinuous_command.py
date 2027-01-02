@@ -253,6 +253,22 @@ def test_prepare_refuses_a_calendar_span_bin_does_not_make(command):
     assert errors[0].endswith("for example span=1mon."), errors
 
 
+@pytest.mark.parametrize("typed", [
+    "1w@w1+6h", "1w@foo", "1w@w9", "1w@", "1w@W1", "1w@week1", "1w@mon", "1w@d",
+    "1d@d+6h", "1d@foo", "1d@", "1mon@w8",
+])
+def test_prepare_refuses_a_snap_before_any_row_is_read(command, typed):
+    command.fieldnames = ["host"]
+    command.span = typed
+
+    with pytest.raises(SystemExit):
+        command.prepare()
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1, command.messages
+    assert errors[0].startswith("Could not read span"), errors
+    assert errors[0].endswith("give the span without the @ part."), errors
+
+
 def test_prepare_accepts_a_fixed_width_span(command):
     command.fieldnames = ["host"]
     command.span = "1h"
