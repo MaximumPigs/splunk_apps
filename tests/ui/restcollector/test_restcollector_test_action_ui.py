@@ -97,6 +97,22 @@ def test_a_test_of_an_unsaved_collector_shows_its_requests_and_records_and_makes
     expect(page.locator(ROOT + " tbody tr")).to_have_count(rows_before)
 
 
+def nothing_there(item=""):
+    return ("Paging stopped after page 1 of collect_url%s: the first response had nothing at response_attribute. "
+            "This may be the only page; if the API has more, check response_attribute." % item)
+
+
+def test_a_mistyped_next_page_attribute_is_said_under_notes_and_not_as_a_cut(open_view, mock, shot):
+    page = open_view(APP, VIEW, ready=READY)
+    add_paged_collector(page, mock, "mk" + secrets.token_hex(4))
+    page.locator("#rc-f-response_attribute").fill("next_ur")
+    run_test(page)
+    expect(page.locator(SECTION + " .rc-test-notes li")).to_have_text([nothing_there(), "20 of 30 records are shown."])
+    expect(page.locator(SECTION + " .rc-test-cut")).to_have_count(0)
+    expect(page.locator(SECTION + " .rc-test-outcome-text")).to_have_text("Test finished: 1 request, 30 records.")
+    shot(page, "test-run-nothing-at-attribute")
+
+
 def test_a_failing_collector_shows_each_retry_what_failed_and_how_to_fix_it(collector, sandbox, open_view, mock, shot):
     made = collector(collect_url="%s/status/503" % mock, retry_type="static", retry_codes="503", retry_limit="1",
                      retry_interval_ms="100")
@@ -306,6 +322,23 @@ def test_the_test_section_is_readable_in_both_themes(sandbox, web, mock, shot, t
     assert ("rc-dark" in classes) == (theme == "dark"), classes
     shot(page, "test-run-%s" % theme)
     ux.assert_accessible(page, APP, VIEW, "test-run-%s" % theme)
+    # The longest note, once for each discovered item, wraps inside its section on a narrow window.
+    size = page.viewport_size
+    page.set_viewport_size({"width": 1024, "height": 900})
+    page.locator("#rc-f-response_attribute").fill("next_ur")
+    page.locator("#rc-f-discover_type").select_option("item_list")
+    page.locator("#rc-f-discover_items").fill('["alpha", "bravo"]')
+    run_test(page)
+    notes = page.locator(SECTION + " .rc-test-notes li")
+    expect(notes.filter(has_text="Paging stopped")).to_have_text(
+        [nothing_there(" for item 1 of 2 (id alpha)"), nothing_there(" for item 2 of 2 (id bravo)")])
+    assert notes.evaluate_all("items => items.every(li => li.scrollWidth <= li.clientWidth)")
+    notes.first.scroll_into_view_if_needed()
+    shot(page, "test-run-nothing-at-attribute-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "test-run-nothing-at-attribute-%s" % theme)
+    page.locator("#rc-f-discover_type").select_option("none")
+    page.locator("#rc-f-response_attribute").fill("next_url")
+    page.set_viewport_size(size)
     # With values hidden: the box, its help and the line above the result read in this theme too.
     page.locator("#rc-test-hide").check()
     run_test(page)

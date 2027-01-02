@@ -99,8 +99,9 @@ Pagination = namedtuple("Pagination", [
 PageRequest = namedtuple("PageRequest", ["url", "params"])
 # ``warning`` is True when paging stopped at a limit or a repeated value, so pages may be left.
 # ``reason`` is the log line's text. ``at`` names the cause for the Inputs page, and ``certain`` is False when nothing
-# the API sent shows that there was more, so the page must not claim missing data.
-Stop = namedtuple("Stop", ["reason", "warning", "at", "certain"], defaults=("", True))
+# the API sent shows that there was more, so the page must not claim missing data. ``absent`` is True when the first
+# response had nothing at the next-page attribute (a null or empty value is not absent): a mistyped name looks like this.
+Stop = namedtuple("Stop", ["reason", "warning", "at", "certain", "absent"], defaults=("", True, False))
 
 
 # ------------------------------------------------------------- settings
@@ -493,6 +494,9 @@ class Pager(object):
     def _last():
         return Stop("last page reached", False)
 
+    def _nothing_there(self):
+        return self._last()._replace(absent=self.pages == 1)
+
     def advance(self, request_url, data, headers, record_count):
         """What follows the page just collected: a ``PageRequest`` or a ``Stop``.
 
@@ -509,10 +513,14 @@ class Pager(object):
             context = data if isinstance(data, dict) else {}
             if p.condition is not None and p.condition.evaluate(context) is True:
                 return self._last()
-            candidate = template.lookup_path(context, p.response_attribute)
-            return self._follow_value(request_url, self._value_text(candidate))
+            found = template.read_path(context, p.response_attribute)
+            if found is template.MISSING:
+                return self._nothing_there()
+            return self._follow_value(request_url, self._value_text(found))
         if p.type == "response_header":
             found = header_value(headers, p.response_attribute)
+            if found is None:
+                return self._nothing_there()
             return self._follow_value(request_url, self._value_text(found))
         if p.type == "rfc5988":
             return self._follow_link(request_url, headers)

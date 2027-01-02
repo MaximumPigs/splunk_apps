@@ -573,7 +573,9 @@ body stay those of the first request.
 
 * the attribute (or the header, or the `next` link) is missing, `null` or empty. A
   page that is not JSON, or an error object, has no attribute, so it ends the run
-  as the last page (its records, if any, are indexed);
+  as the last page (its records, if any, are indexed). A scheduled run logs nothing
+  about a next-page value that was not there, so a mistyped `response_attribute`
+  can look like a last page. **Test** can say so (see "Test run");
 * `last_page_expression` is true. It is a condition in the app's language (see
   "Templates and conditions"), evaluated against the parsed response body, whose
   top-level fields are the names: `more == false`, `meta.paging.next == null`. A
@@ -1158,6 +1160,20 @@ endpoint rules. It differs in what it limits and what it does not do:
   the test collected the first 3.", "Stopped after 2 pages of collect_url: the run would ask for
   page 3.", "20 of 57 records are shown."); no request is sent only to find out that another page
   exists.
+* **Nothing at the next-page attribute.** With `response_body` or `response_header`, a first
+  response that has nothing at `response_attribute` may be the only page, or the name may be wrong.
+  This does not fail the test. `notes` says: "Paging stopped after page 1 of collect_url: the first
+  response had nothing at response_attribute. This may be the only page; if the API has more, check
+  response_attribute." "Nothing" means that the key or the header is not there. With
+  `response_body`, a `null` higher up the path (`"meta": null` for `meta.paging.next`) counts as not
+  there, and so does a body with no names to look in (a list, a single value or, for the collect
+  request, anything that is not JSON). A discovered item is named (`... of collect_url for item 2 of
+  3 (id b): ...`; by number alone with **Hide every value**), and the discover request gets the same
+  note, naming `discover_url` and `discover_response_attribute`. It is not a cut, so it is not in
+  `cut_short`. There is no note when the value is there but `null` or empty, when page 1 ends paging
+  for another reason (`last_page_expression` is true, or the page holds no records and
+  `stop_on_empty_results` is on), or with the other pagination types. A scheduled run logs nothing
+  of this.
 * **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
   a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
   that would end past the limit is not made, and a test that runs out says "The test stopped at its
@@ -2164,6 +2180,17 @@ What to do depends on the cause the row names (discover has its own settings:
   `response_body`, a `last_page_expression` that is true on that page ends the run there, with no
   warning). Otherwise check that `response_attribute` and `next_parameter` (`next_relation` and
   `current_relation` for `rfc5988`) name what the API really moves on with.
+
+**Only page 1 is collected, and nothing says why.** Press **Test**. The note "Paging stopped after
+page 1 of collect_url: the first response had nothing at response_attribute" (for discover,
+`discover_url` and `discover_response_attribute`) means that paging found no next-page value where
+the setting says. If the API has more pages, compare the setting with what the API sends. For
+`response_header`, open the request in the result: it lists the response's headers by name (up to
+50). For `response_body`, give the full path (`meta.paging.next`, not `next`). For the collect
+request, a test with `data_field` blank shows a body that is a JSON object as one record, cut at
+1,024 characters. A body that is a list has no attribute to name: such an API pages in another way,
+if at all (see `pagination_type`). With no note, see "When paging stops" under "Pagination" for the
+other things that end paging.
 
 **"Not run yet" for every collector.** The input runs on one node and the Inputs page reads the
 last-run record from the node that serves it; when they differ, the page cannot see it (see

@@ -337,6 +337,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
         rc.log.setLevel(saved_logging[2])
 
     notes.extend(limits.notes)
+    notes.extend(limits.hints)
     cuts.extend(limits.notes)
     if clock() >= deadline and not ok and message != testcore.LIMIT_NOTE:
         notes.append(testcore.LIMIT_NOTE)

@@ -122,7 +122,8 @@ response_attribute = <string>
 * last part of the response_body path
 * (meta.paging.next sends next=<value>, and @odata.nextLink sends nextLink=<value>),
 * replacing a parameter of that name in collect_url and collect_params.
-* A missing, null or empty value is the last page.
+* A missing, null or empty value is the last page. A test run adds a note when paging ended on the
+* first response because the value was missing from it, as the name may then be wrong.
 
 next_parameter = <string>
 * response_body and response_header only. Optional. The request parameter that carries a

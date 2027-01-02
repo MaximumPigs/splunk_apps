@@ -655,9 +655,11 @@ def test_a_dotted_key_holds_the_next_link():
     assert step == pg.PageRequest("https://%s/v1/records?$skiptoken=1" % HOST_SECRET, [])
 
 
-@pytest.mark.parametrize("data", [{}, {ODATA: None}, {ODATA: ""}, [{ODATA: "/x"}], None])
-def test_without_the_dotted_key_the_page_is_the_last(data):
-    assert body_pager(response_attribute=ODATA).advance(FIRST, data, [], 1) == pg.Stop("last page reached", False)
+@pytest.mark.parametrize("data, absent", [({}, True), ({ODATA: None}, False), ({ODATA: ""}, False),
+                                          ([{ODATA: "/x"}], True), (None, True)])
+def test_without_the_dotted_key_the_page_is_the_last(data, absent):
+    assert body_pager(response_attribute=ODATA).advance(FIRST, data, [], 1) \
+        == pg.Stop("last page reached", False, absent=absent)
 
 
 @pytest.mark.parametrize("value", [True, ["x"], {"a": 1}, 1.5, "\ud800"])
@@ -835,3 +837,62 @@ TIME = "the 600-second paging limit per run"
 ])
 def test_what_the_inputs_page_says_of_a_run_that_stopped_early(args, expected):
     assert pg.incomplete_text(**args) == expected
+
+
+# -- nothing at the next-page attribute on the first response (#521) -----------
+
+def last_page(absent):
+    return pg.Stop("last page reached", False, absent=absent)
+
+
+@pytest.mark.parametrize("data", [
+    {}, {"meta": {}}, {"meta": None}, {"meta": {"paging": {}}}, {"meta": {"paging": {"nxt": "c2"}}},
+    {"meta": ["paging"]}, [{"meta": {"paging": {"next": "c2"}}}], "meta.paging.next", 7, None,
+])
+def test_a_first_body_with_nothing_at_the_attribute_says_it_was_absent(data):
+    assert body_pager().advance(FIRST, data, [], 1) == last_page(True)
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_a_null_or_empty_value_in_the_body_is_not_absent(value):
+    data = {"meta": {"paging": {"next": value}}}
+    assert body_pager().advance(FIRST, data, [], 1) == last_page(False)
+
+
+def header_pager():
+    return pager(pagination_type="response_header", response_attribute="X-Next")
+
+
+@pytest.mark.parametrize("headers, absent", [
+    ([], True), ([("X-Nxt", "c2")], True), ([("X-Next", "")], False), ([("x-next", "  ")], False),
+])
+def test_a_first_answer_without_the_header_says_it_was_absent_and_an_empty_header_does_not(headers, absent):
+    assert header_pager().advance(FIRST, {}, headers, 1) == last_page(absent)
+
+
+def test_only_the_first_response_says_the_value_was_absent():
+    walk = body_pager()
+    walk.advance(FIRST, {"meta": {"paging": {"next": "c2"}}}, [], 1)
+    assert walk.advance(FIRST, {}, [], 1) == last_page(False)
+    walk = header_pager()
+    walk.advance(FIRST, {}, [("X-Next", "c2")], 1)
+    assert walk.advance(FIRST, {}, [], 1) == last_page(False)
+
+
+def test_a_page_ended_by_the_expression_says_nothing_of_the_attribute():
+    walk = body_pager(last_page_expression="more == false")
+    assert walk.advance(FIRST, {"more": False}, [], 1) == last_page(False)
+    assert body_pager(last_page_expression="more == false").advance(FIRST, {"more": True}, [], 1) == last_page(True)
+
+
+@pytest.mark.parametrize("make", [body_pager, header_pager])
+def test_an_empty_page_that_ends_paging_says_nothing_of_the_attribute(make):
+    assert make().advance(FIRST, {}, [], 0) == last_page(False)
+
+
+def test_an_empty_page_that_does_not_end_paging_says_the_value_was_absent():
+    assert body_pager(stop_on_empty_results="false").advance(FIRST, {}, [], 0) == last_page(True)
+
+
+def test_the_first_page_being_the_limit_too_still_says_the_value_was_absent():
+    assert body_pager(page_limit="1").advance(FIRST, {}, [], 1) == last_page(True)

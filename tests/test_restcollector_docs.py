@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import restcollector as rc
 import restcollector_auth_core as auth_core
 import restcollector_core as core
 import restcollector_discovercore as discovercore
@@ -587,3 +588,9 @@ def test_the_readme_limits_which_saved_value_reaches_the_pages_left_at_a_limit()
                  "The default saved value, `latestTime`, does not reach those pages: it is the end of the run",
                  "The default `latestTime` is not such a value"):
         assert said in flat, said
+
+
+def test_the_readme_quotes_the_note_of_a_first_response_with_nothing_at_the_attribute():
+    limits = rc.Limits(2)
+    limits.absent("collect_url", "response_attribute")
+    assert '"%s"' % limits.hints[0] in " ".join(section("Test run").split())

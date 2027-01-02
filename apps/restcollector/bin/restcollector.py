@@ -217,11 +217,21 @@ class _Fatal(Exception):
 class Limits(object):
     """The caps of a test run (restcollector_testrun): at most ``max_pages`` pages of one
     discover or collect task. ``notes`` collects what a cap cut short, for the person reading the
-    test. A real run has no limits (``_Run.limits`` is None) and is unchanged."""
+    test, and ``hints`` what else they should know, which the answer must not call cut short.
+    A real run has no limits (``_Run.limits`` is None) and is unchanged."""
 
     def __init__(self, max_pages):
         self.max_pages = max_pages
         self.notes = []
+        self.hints = []
+
+    def absent(self, request, setting, item=None):
+        """The first response had nothing at the next-page attribute. Only the setting's name is
+        said, never its value or anything the API sent."""
+        where = "" if item is None else " for %s" % item
+        self.hints.append("Paging stopped after page 1 of %s%s: the first response had nothing at %s. "
+                          "This may be the only page; if the API has more, check %s."
+                          % (request, where, setting, setting))
 
     def reached(self, pages):
         return pages >= self.max_pages
@@ -510,6 +520,8 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
             if step.warning:
                 log.warning("collector %s: %s", run.name, step.reason)
                 run.stops.append(step)
+            if run.limits and step.absent:
+                run.limits.absent("collect_url", "response_attribute", progress.item)
             break
         if run.limits and run.limits.reached(pages):
             run.limits.stopped("collect_url", pages, progress.item)
@@ -581,6 +593,9 @@ def _discover_items(run, discover, name):
         step = pager.advance(prepared.url, value if isinstance(value, dict) else None, headers,
                              len(records))
         more = not isinstance(step, paging.Stop)
+        # Before the count is checked: a refusal there must not lose what the first page showed.
+        if run.limits and not more and step.absent:
+            run.limits.absent("discover_url", "discover_response_attribute")
         items.check(more)
         value = headers = records = None
         if not more:

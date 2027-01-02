@@ -272,6 +272,16 @@ def test_a_run_a_cap_cut_short_says_so_in_a_second_banner_and_does_not_repeat_th
     assert texts(page, ".rc-test-cut") == []  # a clean run has no second banner
 
 
+def test_a_note_that_nothing_was_at_the_attribute_is_under_notes_with_no_cut_banner(node, tmp_path):
+    note = ("Paging stopped after page 1 of collect_url: the first response had nothing at response_attribute. "
+            "This may be the only page; if the API has more, check response_attribute.")
+    page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": answer([exchange(status=200)],
+                                                                                notes=[note])}})
+    assert texts(page, ".rc-test-notes li") == [note]
+    assert texts(page, ".rc-test-cut") == []
+    assert "Notes" in texts(page, ".rc-test-heading")
+
+
 def test_a_failed_test_says_what_failed_and_how_to_fix_it_and_still_shows_what_was_collected(node, tmp_path):
     failed = answer(three()[:2], records=['{"id": 1}'], ok=False, message="the server answered HTTP 503 to the collect_url request")
     page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": failed}})

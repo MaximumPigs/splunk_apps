@@ -21,6 +21,7 @@ import pytest
 import restcollector as rc
 import restcollector_auth_core as auth_core
 import restcollector_core as core
+import restcollector_discovercore as discovercore
 import restcollector_sa_testkeys as sa_keys
 import restcollector_statecore as sc
 import restcollector_testrun as tr
@@ -1143,3 +1144,139 @@ def test_oauth_tokens_under_a_dotted_key_are_masked_when_the_api_echoes_them(env
     assert result["records_total"] == 1 and MASK in result["records"][0]["text"]
     dump = json.dumps(result)
     assert access not in dump and rotated not in dump
+
+
+# ---------------------------------------------- nothing at the next-page attribute (#521)
+
+def nothing_there(request="collect_url", setting="response_attribute", item=None):
+    where = "" if item is None else " for %s" % item
+    return ("Paging stopped after page 1 of %s%s: the first response had nothing at %s. This may be the only page; "
+            "if the API has more, check %s." % (request, where, setting, setting))
+
+
+BY_BODY = {"data_field": "items", "pagination_type": "response_body", "response_attribute": "meta.paging.nxt"}
+BY_HEADER = {"data_field": "items", "pagination_type": "response_header", "response_attribute": "X-Nxt"}
+# The whole body as one record: for an answer that is no object and has no ``items``.
+WHOLE = dict(BY_BODY, data_field="")
+NEXT = "https://%s/records?cursor=2" % HOST
+
+
+def answered(headers=None, **body):
+    body.setdefault("items", [{"id": 1}])
+    return Reply(json.dumps(body).encode(), headers=headers)
+
+
+def under(value):
+    return {"paging": {"nxt": value}}
+
+
+def assert_noted(result, *notes):
+    """The test succeeded, the notes are exactly ``notes`` and none of them says the run was cut short."""
+    assert result["ok"] is True, (result["message"], result["messages"])
+    assert result["notes"] == list(notes)
+    assert result["cut_short"] == [] and result["messages"] == []
+
+
+@pytest.mark.parametrize("params, reply", [
+    # The typo the item was filed for: the API says meta.paging.next, the setting meta.paging.nxt.
+    (BY_BODY, lambda: answered(meta={"paging": {"next": NEXT}})),
+    (BY_BODY, lambda: answered(meta=None)),
+    (WHOLE, lambda: Reply(b'[{"id": 1}]')),
+    (WHOLE, lambda: Reply(b'"only text in quotes"')),
+    (WHOLE, lambda: Reply(b"only plain text", content_type="text/plain")),
+    (BY_HEADER, lambda: answered(headers={"X-Next": NEXT})),
+], ids=["typo", "parent-null", "list", "json-text", "plain-text", "header"])
+def test_a_first_response_with_nothing_at_the_attribute_is_noted(env, params, reply):
+    result = go(Transport(reply()), params)
+    assert_noted(result, nothing_there())
+    assert result["message"] == "Test finished: 1 request, 1 record."
+
+
+EMPTY_OFF = dict(BY_BODY, stop_on_empty_results="false")
+BY_MORE = dict(BY_BODY, last_page_expression="more == false")
+
+
+# Each case twice: paging ends on page 1 without a note, and its twin, where only the thing under
+# test differs, has one. A "no note" assertion alone would pass with the feature taken out.
+@pytest.mark.parametrize("quiet, twin", [
+    ((BY_BODY, lambda: [answered(meta=under(None))]), (BY_BODY, lambda: [answered()])),
+    ((BY_BODY, lambda: [answered(meta=under(""))]), (BY_BODY, lambda: [answered()])),
+    ((BY_BODY, lambda: [answered(meta=under("  "))]), (BY_BODY, lambda: [answered()])),
+    ((BY_HEADER, lambda: [answered(headers={"X-Nxt": ""})]), (BY_HEADER, lambda: [answered()])),
+    ((BY_MORE, lambda: [answered(more=False)]), (BY_MORE, lambda: [answered(more=True)])),
+    ((BY_BODY, lambda: [answered(items=[])]), (EMPTY_OFF, lambda: [answered(items=[])])),
+    ((BY_BODY, lambda: [answered(meta=under(NEXT)), answered()]), (BY_BODY, lambda: [answered()])),
+    ((BY_HEADER, lambda: [answered(headers={"X-Nxt": NEXT}), answered()]), (BY_HEADER, lambda: [answered()])),
+    (({"data_field": "items", "pagination_type": "rfc5988"}, lambda: [answered()]),
+     (dict(BY_HEADER, response_attribute="Link"), lambda: [answered()])),
+], ids=["null", "empty", "spaces", "header-empty", "expression", "empty-page", "page-2-body",
+        "page-2-header", "link-header"])
+def test_paging_that_ends_for_another_reason_or_on_a_present_value_has_no_note(env, quiet, twin):
+    params, replies = quiet
+    assert_noted(go(Transport(*replies()), params))
+    params, replies = twin
+    assert_noted(go(Transport(*replies()), params), nothing_there())
+
+
+BY_DISCOVER = dict(DISCOVER, discover_data_field="items", discover_pagination_type="response_body",
+                   discover_response_attribute="nxt")
+
+
+@pytest.mark.parametrize("params, reply", [
+    (BY_DISCOVER, lambda: answered(next=NEXT)),
+    (dict(BY_DISCOVER, discover_pagination_type="response_header", discover_response_attribute="X-Nxt"),
+     lambda: answered(headers={"X-Next": NEXT})),
+], ids=["body", "header"])
+def test_a_discover_request_with_nothing_at_its_attribute_is_noted_by_its_own_settings(env, params, reply):
+    result = go(Transport(reply(), records(1)), params)
+    assert_noted(result, nothing_there("discover_url", "discover_response_attribute"))
+    assert [e["stage"] for e in result["exchanges"]] == ["discover", "collect"]
+
+
+@pytest.mark.parametrize("params, reply", [
+    (BY_DISCOVER, lambda: answered(nxt=None)),
+    (dict(BY_DISCOVER, discover_pagination_type="response_header", discover_response_attribute="X-Nxt"),
+     lambda: answered(headers={"X-Nxt": ""})),
+], ids=["body-null", "header-empty"])
+def test_a_discover_request_whose_attribute_is_there_but_empty_has_no_note(env, params, reply):
+    assert_noted(go(Transport(reply(), records(1)), params))
+
+
+def test_each_discovered_item_without_the_value_has_its_own_note(env):
+    params = dict(DISCOVER, **BY_BODY)
+    result = go(Transport(items_reply(3), answered(), answered(meta=under(None)), answered()), params)
+    assert_noted(result, nothing_there(item="item 1 of 3 (id 0)"), nothing_there(item="item 3 of 3 (id 2)"))
+
+
+def test_a_test_that_hides_values_names_an_item_by_its_number_alone(env):
+    params = dict(DISCOVER, **BY_BODY)
+    found = Reply(b'[{"id": "zz-first"}, {"id": "zz-second"}]')
+    result = go(Transport(found, answered(), answered(meta=under(None))), params, hide_values=True)
+    assert_noted(result, nothing_there(item="item 1 of 2"))
+    assert "zz-first" not in json.dumps(result["notes"])
+
+
+def test_the_note_repeats_neither_the_path_nor_anything_the_api_sent(env):
+    params = dict(DISCOVER, **BY_BODY)
+    params["response_attribute"] = "zzparent.zzleaf"
+    transport = Transport(Reply(b'[{"id": "zzident", "name": "zzname"}]'),
+                          answered(items=["zzrecord"], zzparent={"zzother": "zzvalue"},
+                                   headers={"X-Zz": "zzheader"}))
+    result = go(transport, params)
+    assert_noted(result, nothing_there(item="item 1 of 1 (id zzident)"))
+    assert "zz" not in result["notes"][0].replace("zzident", "")
+
+
+def test_the_note_stays_when_a_later_item_fails_the_test(env):
+    params = dict(DISCOVER, retry_type="disabled", **BY_BODY)
+    result = go(Transport(items_reply(2), answered(), Reply(b"x", status=500)), params)
+    assert result["ok"] is False and result["message"] == "1 of 2 discovered items failed"
+    assert result["notes"] == [nothing_there(item="item 1 of 2 (id 0)")]
+    assert result["cut_short"] == []
+
+
+def test_the_discover_note_stays_when_the_items_are_too_many_to_collect(env):
+    found = [{"id": n} for n in range(discovercore.MAX_ITEMS + 1)]
+    result = go(Transport(answered(items=found)), BY_DISCOVER)
+    assert result["ok"] is False and "items, more than" in result["message"]
+    assert result["notes"] == [nothing_there("discover_url", "discover_response_attribute")]

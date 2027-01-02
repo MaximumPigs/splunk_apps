@@ -367,3 +367,26 @@ def test_no_message_of_a_stopped_run_holds_a_url_a_cursor_or_an_item(env):
     assert message.startswith("Incomplete: ")
     for value in (HOST, "item-s3cr3t", "disc-cursor", "col-cursor", "token", "https", "/"):
         assert value not in message
+
+
+def test_a_scheduled_run_says_nothing_of_a_next_page_value_that_was_not_there(env, level_reset):
+    # Every response lacks the configured value: a test run notes it (#521), a scheduled run writes what
+    # it wrote before, not one line more even at Debug.
+    rc.apply_log_level(lambda: "DEBUG")
+    transport = Transport(reply_json({"items": ["a", "b"]}), reply_json({"items": [{"n": 1}]}),
+                          reply_json({"items": [{"n": 2}]}))
+    ok, _ = discovered(env, transport, {
+        "data_field": "items", "pagination_type": "response_body", "response_attribute": "meta.paging.nxt",
+        "discover_data_field": "items", "discover_pagination_type": "response_header",
+        "discover_response_attribute": "X-Nxt"})
+    assert ok
+    # Without the date and time at the start of each line.
+    assert [line.split(" ", 2)[2] for line in log_text(env).splitlines()] == [
+        "DEBUG collector my_collector: the discover_url request answered HTTP 200, 21 bytes in 0.0 s",
+        "DEBUG collector my_collector: the collect_url request answered HTTP 200, 21 bytes in 0.0 s",
+        "DEBUG collector my_collector: page 1: 1 record",
+        "DEBUG collector my_collector: the collect_url request answered HTTP 200, 21 bytes in 0.0 s",
+        "DEBUG collector my_collector: page 1: 1 record",
+        "INFO collector my_collector: GET 2 records from 2 discovered items, 2 pages in 0.0 s",
+    ]
+    assert last_run(env) == {"finished": NOW, "ok": True, "records": 2, "pages": 2, "message": ""}
