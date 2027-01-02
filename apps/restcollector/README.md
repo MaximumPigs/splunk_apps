@@ -39,7 +39,8 @@ or the `admin_all_objects` capability (see "What a role needs").
 7. Click **Save**. The page shows `Created "<name>".` and the new row. The collector is enabled
    and Splunk runs it as soon as it is saved, then at every interval.
 8. Read the result. The row's last run shows `3 records` when it worked (a collector that pages also shows the
-   page count, for example `120 records, 3 pages`), or `Failed:` and the reason when it did not; a collector that has not run yet shows `Not run yet`. Then search the
+   page count, for example `120 records, 3 pages`), or `Failed:` and the reason when it did not; a collector that has not run yet shows `Not run yet`. A run that
+   worked but stopped paging early adds why, for example `500 records, 50 pages. Incomplete: stopped at page_limit` (see "Troubleshooting"). Then search the
    events:
 
    ```
@@ -82,6 +83,8 @@ holds some other value, or the browser does not say which setting to follow.
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
 and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
+run that worked but stopped paging early has a warning after its counts, which starts with
+"Incomplete" or "Possibly incomplete" (see "Pagination"). A
 filter box narrows the list by name, host, index or account. A name that is too long for its column
 wraps after an underscore, hyphen, dot, colon, slash or at sign (or at a space), and breaks inside a
 word only where a part between those is itself wider than the column; when the page is too narrow
@@ -584,10 +587,23 @@ body stay those of the first request.
 
 **Limits.** `page_limit` (default 50) caps the pages of one run; `0` means all pages
 up to a hard ceiling of **1000 pages per run**, which no setting raises. When a
-run stops at either while the API still had more pages, `restcollector.log` gets
+run stops at either and the API has not shown that the page was its last, `restcollector.log` gets
 a `WARNING` (`stopped after 50 pages (page_limit); the API had more pages, which
 this run did not collect`); the run still succeeds, and the range moves on, so
-those pages are not collected later.
+those pages are not collected later (but see the exception below). The Inputs page says it too, after the
+run's counts: `Incomplete: stopped at page_limit`, or `Incomplete: stopped at the
+1000-page ceiling per run`. It says `Possibly incomplete` instead of `Incomplete`
+where nothing the API sent shows that there was more: for `offset_limit` and
+`page_size`, when that page was full and no total was read from it
+(`total_record_field`, `total_page_field`), and when it named a next-page value
+already sent (see "Loops"). The log line is the same for both words.
+
+The exception is a collector that asks for what comes after a saved value read from the records
+themselves, such as a unique id or a sequence number kept by `greatest`, of an API that lists the
+oldest first over all its pages (see "Saved state"). Its next run goes on after the last record
+indexed, so it reaches the pages left. A record left behind that has the same value as that last one
+is skipped. The default saved value, `latestTime`, does not reach those pages: it is the end of the
+run, not a value of the last record. Nor does any such value when the API lists the newest first.
 
 **Paging time limit.** A run also stops asking for pages once it has run for 3 times
 `interval`, but not under 600 seconds and not over 3600 seconds. The limit is fixed (no
@@ -596,8 +612,10 @@ before each next page is requested: a page already being received finishes. A sl
 therefore cannot keep one run, and the time range, going for hours. The run stops like
 `page_limit` does: a `WARNING` (`stopped after 6 pages, 600 s into the run (the 600-second
 paging limit per run); the API had more pages, which this run did not collect`), the run
-still succeeds and the range moves on. If `page_limit` is reached at the same time, its
-message is the one logged. This is separate from the retry limit in "Retries", which only
+still succeeds and the range moves on. The Inputs page says `Incomplete: stopped at the
+600-second paging limit per run`, with the run's own number of seconds, or `Possibly
+incomplete` as above. If `page_limit` is reached at the same time, it is the one logged
+and shown. This is separate from the retry limit in "Retries", which only
 decides whether a failed request is tried again. A test run has no paging limit of its own
 (it has its own limits, see "Test run").
 
@@ -605,7 +623,11 @@ decides whether a failed request is tried again. A test run has no paging limit 
 was already sent in the run (including `A, B, A`, and the first request's own value
 of the cursor parameter) stops the run with a `WARNING` and the run succeeds, so the
 same pages are not indexed again on every interval. For `rfc5988`, a next link equal to
-the current request, or to the link named by `current_relation`, is a repeat too.
+the current request, or to the link named by `current_relation`, is a repeat too. The
+Inputs page says `Possibly incomplete: stopped at a repeated next-page value`: some APIs
+send such a value on their last page, and then nothing is missing; if there were more
+pages, they are not collected later (with the exception under "Limits"). A repeat on the page that also reaches `page_limit`
+or the paging time limit is shown as that limit, still `Possibly incomplete`.
 
 **Next-page URLs are checked.** A followed URL must be `https://` and on the same host
 and port as the first request, so a response cannot send your configured headers (an
@@ -1013,7 +1035,15 @@ limit fails discover and says to take one value with `discover_item_field`.
 the run's `${earliest}` and `${latest}`, every event's time is `${latest}`, and the collect
 pagination applies to each item on its own (its own `page_limit`).
 The paging time limit (see "Pagination") is the run's, not each item's: once it has passed, each
-later item collects its first page only and logs the same `WARNING`.
+later item collects its first page only and, unless that page shows it is the last, logs a
+`WARNING`.
+
+When items stopped early, the Inputs page shows one warning for the whole run, with the number of
+those items and each cause once: `Incomplete: 3 of 12 discovered items stopped at page_limit`, or, with two
+causes, `... stopped at page_limit or the 600-second paging limit per run`. A discover request that
+stopped early comes first: `Incomplete: discover stopped at discover_page_limit`. The word is
+`Possibly incomplete` only when none of the stops shows that pages were left (see "Pagination"). A
+run with a failed item shows its failure instead.
 
 **When something fails.** A discover failure fails the run: one `ERROR`, no collect, the time
 range not moved (`discover failed on page 2: ...` when it was paging). One failed collect task
@@ -2052,7 +2082,8 @@ the setting that moves a limit; a limit with none is fixed.
 A run that one of these stops says so in the log. A response over the size limit, or a run that runs
 out of time, fails: the time range does not move, so the next run covers the same window again.
 Reaching `page_limit`, the 1000-page ceiling or the paging time limit is a `WARNING` and the run succeeds: the time range
-moves on, so the pages left are not collected later (see "Pagination").
+moves on, so the pages left are not collected later (see "Pagination"). The Inputs page shows a warning after the run's
+counts (see "Troubleshooting").
 
 ## Troubleshooting
 
@@ -2109,6 +2140,31 @@ input (a search head, or a heavy forwarder) can reach DNS. It is never retried.
 for HMAC); check the account's user name and secrets (see "Authentication", "Failures"). For HMAC
 check the key and its `hmac_key_encoding`, `hmac_string_to_sign`, and this host's clock.
 
+**"Incomplete" or "Possibly incomplete" after the last run's counts.** The run worked and indexed
+what it collected, but stopped paging at a limit or a repeated value. The time range has moved on,
+so any pages left behind are not collected later: a changed setting applies from the next run on. (The
+exception is a collector that asks for what comes after a saved value read from the records, such as
+an id, of an API that lists the oldest first. The default `latestTime` is not such a value: see
+"Pagination", Limits.)
+What to do depends on the cause the row names (discover has its own settings:
+`discover_page_limit`, `discover_record_limit`, `discover_params` and so on):
+
+* `page_limit`: raise it, up to 1000, or ask for larger pages, so there are fewer. For
+  `offset_limit` and `page_size` that is `record_limit`, no higher than the API really returns (a
+  shorter page counts as the last); for the other types it is the API's own parameter, if it has
+  one, in `collect_params` or the URL. For `offset_limit` and `page_size`, where the word is
+  `Possibly incomplete` and the API sends a total, name it in `total_record_field` (or, for
+  `page_size`, `total_page_field`): the run then knows whether it has the last page.
+* `the 1000-page ceiling per run`: no setting raises it; ask for larger pages as above, or split
+  the data over several collectors with a filter the API offers.
+* `the 600-second paging limit per run` (the number is the run's own): ask for larger pages, so
+  there are fewer requests. An `interval` over 200 seconds also gives a run more time (three times
+  the interval, at most 3600 seconds), but each run then covers a longer time range too.
+* `a repeated next-page value`: if the API sends it on its last page, nothing is missing (for
+  `response_body`, a `last_page_expression` that is true on that page ends the run there, with no
+  warning). Otherwise check that `response_attribute` and `next_parameter` (`next_relation` and
+  `current_relation` for `rfc5988`) name what the API really moves on with.
+
 **"Not run yet" for every collector.** The input runs on one node and the Inputs page reads the
 last-run record from the node that serves it; when they differ, the page cannot see it (see
 "Logging", Last run). Search `restcollector.log` instead.
@@ -2146,9 +2202,10 @@ A character that has no UTF-8 form (an unpaired surrogate) is written to the log
 the line that holds it is kept, in the input's lines and in the endpoints'.
 
 **Last run.** Each run leaves a small record (when it finished, whether it worked, its record and
-page counts, or the reason it failed) in the input's checkpoint directory
+page counts, and the reason it failed or stopped paging early) in the input's checkpoint directory
 (`var/lib/splunk/modinputs/restcollector`), beside the time-range checkpoint, for the Inputs page.
-The reason is the same text as the failure's log line, with every secret masked, and never holds
+The reason a run failed is worded as in its log line (for failed discovered items, their
+number), with every secret masked; the reason it stopped early names only the cause and, with discover, how many items. Neither holds
 a URL. A record that cannot be written is a warning in the log and never changes the run's result.
 The record is on the node where the input runs, and the Inputs page reads it from the node that serves
 the page, so where those differ (an input on a heavy forwarder, a page on a search head) the page shows

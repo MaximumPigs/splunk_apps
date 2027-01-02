@@ -336,6 +336,62 @@ def test_inputs_groups_big_counts_and_a_blank_app_still_shows_a_name(node, tmp_p
     assert texts(page, ".rc-app") == ["Unknown"]
 
 
+def stopped(name, **last_run):
+    run = {"finished": time.time() - 60, "ok": True, "records": 500, "pages": 50,
+           "message": "Incomplete: stopped at page_limit"}
+    run.update(last_run)
+    return collector(name, last_run=run)
+
+
+def classes(page, selector):
+    return [sorted(p["attrs"]["class"].split()) for p in probe(page, selector)]
+
+
+def test_inputs_a_run_that_left_pages_shows_why_after_the_counts_in_a_style_of_its_own(node, tmp_path):
+    markup = "Incomplete: <img src=x onerror=alert(1)>"
+    answer = {"can_edit": True, "collectors": [
+        stopped("a-limit"),
+        stopped("b-no-items", records=0, pages=None,
+                message="Incomplete: discover stopped at discover_page_limit"),
+        stopped("c-no-count", records=None, pages=None),
+        stopped("d-healthy", message=""),
+        stopped("e-failed", ok=False, message="failed: HTTP 500"),
+        stopped("f-markup", message=markup),
+    ]}
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}},
+                    probe=[".rc-result", ".rc-result-warning", "img"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-result") == [
+        "500 records, 50 pages. Incomplete: stopped at page_limit",
+        "0 records. Incomplete: discover stopped at discover_page_limit",
+        "Succeeded. Incomplete: stopped at page_limit",
+        "500 records, 50 pages",
+        "Failed: failed: HTTP 500",
+        "500 records, 50 pages. " + markup]
+    assert classes(page, ".rc-result") == [
+        ["rc-result", "rc-result-incomplete"], ["rc-result", "rc-result-incomplete"],
+        ["rc-result", "rc-result-incomplete"], ["rc-result", "rc-result-ok"],
+        ["rc-result", "rc-result-failed"], ["rc-result", "rc-result-incomplete"]]
+    assert texts(page, ".rc-result-warning") == [
+        "Incomplete: stopped at page_limit", "Incomplete: discover stopped at discover_page_limit",
+        "Incomplete: stopped at page_limit", markup]
+    assert probe(page, "img") == []
+
+
+@pytest.mark.parametrize("message", [None, ""])
+def test_inputs_a_successful_record_with_no_message_looks_as_before(node, tmp_path, message):
+    run = {"finished": time.time() - 60, "ok": True, "records": 2, "pages": 1}
+    if message is not None:
+        run["message"] = message
+    answer = {"can_edit": True, "collectors": [collector("plain", last_run=run)]}
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}},
+                    probe=[".rc-result", ".rc-result-warning"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-result") == ["2 records, 1 page"]
+    assert classes(page, ".rc-result") == [["rc-result", "rc-result-ok"]]
+    assert probe(page, ".rc-result-warning") == []
+
+
 def test_inputs_the_count_is_announced_and_the_table_scrolls_from_the_keyboard(node, tmp_path):
     # A reader's table has no control to tab to, so its scroll area is a named, focusable region.
     page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": collectors_answer(can_edit=False)}},

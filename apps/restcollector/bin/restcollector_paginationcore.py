@@ -97,8 +97,10 @@ Pagination = namedtuple("Pagination", [
 # ``url`` set: follow this URL. ``params``: paging parameters that replace
 # same-named ones in the URL's query and in collect_params.
 PageRequest = namedtuple("PageRequest", ["url", "params"])
-# ``warning`` is True when pages the API still had were not collected.
-Stop = namedtuple("Stop", ["reason", "warning"])
+# ``warning`` is True when paging stopped at a limit or a repeated value, so pages may be left.
+# ``reason`` is the log line's text. ``at`` names the cause for the Inputs page, and ``certain`` is False when nothing
+# the API sent shows that there was more, so the page must not claim missing data.
+Stop = namedtuple("Stop", ["reason", "warning", "at", "certain"], defaults=("", True))
 
 
 # ------------------------------------------------------------- settings
@@ -465,16 +467,17 @@ class Pager(object):
 
     # -- the stop rules ------------------------------------------------
 
-    def _limit_reached(self):
+    def _limit_reached(self, certain=True):
         limit = self.p.page_limit or MAX_PAGES_PER_RUN
         if self.pages < min(limit, MAX_PAGES_PER_RUN):
-            return self._time_limit_reached()
+            return self._time_limit_reached(certain)
         which = (self._prefix + "page_limit" if self.p.page_limit and self.p.page_limit <= MAX_PAGES_PER_RUN
                  else "the %d-page ceiling per run" % MAX_PAGES_PER_RUN)
         return Stop("stopped after %d page%s (%s); the API had more pages, which this run did "
-                    "not collect" % (self.pages, "" if self.pages == 1 else "s", which), True)
+                    "not collect" % (self.pages, "" if self.pages == 1 else "s", which), True,
+                    which, certain)
 
-    def _time_limit_reached(self):
+    def _time_limit_reached(self, certain):
         if self._time_limit is None:
             return None
         elapsed = self._time_limit.elapsed()
@@ -483,7 +486,8 @@ class Pager(object):
         return Stop("stopped after %d page%s, %d s into the run (the %d-second paging limit per run); "
                     "the API had more pages, which this run did not collect"
                     % (self.pages, "" if self.pages == 1 else "s", int(elapsed),
-                       self._time_limit.seconds), True)
+                       self._time_limit.seconds), True,
+                    "the %d-second paging limit per run" % self._time_limit.seconds, certain)
 
     @staticmethod
     def _last():
@@ -541,7 +545,9 @@ class Pager(object):
             return self._last()
         limited = self._limit_reached()
         if limited:
-            return limited
+            asked = (self._asked_url(request_url, text) if _URL_LIKE.match(text)
+                     else _digest("cursor", self._cursor_name, text) in self._seen)
+            return limited._replace(certain=False) if asked else limited
         if _URL_LIKE.match(text):
             return self._follow_url(request_url, text)
         digest = _digest("cursor", self._cursor_name, text)
@@ -556,14 +562,25 @@ class Pager(object):
         target = _link(links, self.p.next_relation)
         if not target:
             return self._last()
+        current = _link(links, self.p.current_relation) if self.p.current_relation else None
+        again = bool(current) and self._same_page(request_url, current, target)
         limited = self._limit_reached()
         if limited:
-            return limited
-        if self.p.current_relation:
-            current = _link(links, self.p.current_relation)
-            if current and self._same_page(request_url, current, target):
-                return self._repeat()
+            asked = again or self._asked_url(request_url, target)
+            return limited._replace(certain=False) if asked else limited
+        if again:
+            return self._repeat()
         return self._follow_url(request_url, target)
+
+    def _asked_url(self, request_url, reference):
+        """True when the next-page URL was already requested. Asked at a limit only: some APIs
+        name such a URL on their last page, so the limit must not claim there was more. A URL
+        that cannot be read is no repeat; nothing is requested at a limit, so it is not refused
+        here either."""
+        try:
+            return _digest("url", _normal(self._resolve(request_url, reference))) in self._seen
+        except (ValueError, PageRefused):
+            return False
 
     def _same_page(self, request_url, current, target):
         """True when the current and next links name the same page. A link
@@ -581,6 +598,7 @@ class Pager(object):
         if record_count < p.record_limit:
             return self._last()
         body = data if isinstance(data, dict) else {}
+        total_pages = None
         total = _whole_number(template.lookup_path(body, p.total_record_field)) \
             if p.total_record_field else None
         if p.type == "offset_limit":
@@ -596,7 +614,9 @@ class Pager(object):
                 return self._last()
         if total is not None and covered >= total:
             return self._last()
-        limited = self._limit_reached()
+        # A full page with no total may be the last one: then a limit does not prove that
+        # records were left.
+        limited = self._limit_reached(certain=total is not None or total_pages is not None)
         if limited:
             return limited
         self._position += step
@@ -639,5 +659,38 @@ class Pager(object):
 
     @staticmethod
     def _repeat():
+        # Not certain: some APIs repeat the value on their last page.
         return Stop("the next-page value repeated one already requested; stopped to avoid a "
-                    "loop", True)
+                    "loop", True, "a repeated next-page value", False)
+
+
+def incomplete_text(stops=(), total=None, discover=None):
+    """What the Inputs page says of a successful run that stopped at a limit or a repeated
+    next-page value, "" when none did.
+
+    ``stops`` are the collect Stops that warn: one at most, or one per discovered item that
+    stopped, with ``total`` the number of items (None without discover). ``discover`` is the
+    discover request's own Stop. Built from fixed words, setting names and numbers only, so
+    it can hold nothing the API sent.
+    """
+    parts = []
+    if discover is not None:
+        parts.append("discover stopped at %s" % discover.at)
+    if stops:
+        causes = []
+        for stop in stops:
+            if stop.at not in causes:
+                causes.append(stop.at)
+        listed = causes[-1]
+        if len(causes) > 1:
+            listed = "%s or %s" % (", ".join(causes[:-1]), listed)
+        if total is not None:
+            listed = "%d of %d discovered item%s stopped at %s" % (
+                len(stops), total, "" if total == 1 else "s", listed)
+        else:
+            listed = "stopped at %s" % listed
+        parts.append(listed)
+    if not parts:
+        return ""
+    certain = any(stop.certain for stop in list(stops) + [discover] if stop is not None)
+    return "%s: %s" % ("Incomplete" if certain else "Possibly incomplete", "; ".join(parts))

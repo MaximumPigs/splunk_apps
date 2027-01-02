@@ -35,7 +35,7 @@ prose, wrap them in backticks so no renderer mistakes them for a tag.
 The listing claims only what apps/restcollector/README.md says: the same
 numbers and the same message text. Change both together.
 
-Last reviewed against app version 1.24.5.
+Last reviewed against app version 1.24.6.
 
 
 ===============================================================================
@@ -157,7 +157,8 @@ that turns that off, and no plain HTTP. Credentials stay in `storage/passwords`.
 5. Click **Save**. Splunk runs the collector at once and then at every interval.
 
 The collector's row shows the last run, such as `3 records`, or
-`Failed:` and the reason. Search the events:
+`Failed:` and the reason. A run that stopped paging early adds a warning, such as
+`Incomplete: stopped at page_limit`. Search the events:
 
 ```spl
 index=<your index> source="restcollector://<name>"

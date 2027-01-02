@@ -5,8 +5,8 @@
  * refers to one of them, so a colour is changed in one place per theme. The page scripts add
  * .rc-dark to the root when the background Splunk drew behind the panel is dark.
  *
- * Meaning is never carried by colour alone: Enabled / Disabled, set / not set and a failed result
- * each say so in words as well.
+ * Meaning is never carried by colour alone: Enabled / Disabled, set / not set, a failed result and
+ * one that may have left pages uncollected each say so in words as well.
  */
 
 #restcollector-inputs,
@@ -31,6 +31,8 @@
     --rc-error-edge: #c0392b;
     --rc-warn-bg: #fff4e0;
     --rc-warn-edge: #a8620a;
+    /* Warning words on the page itself: the edge colour has no margin over 4.5:1 on a hovered row. */
+    --rc-warn-fg: #8f5206;
     --rc-success-bg: #e8f5e9;
     --rc-success-edge: #2e7d32;
     --rc-on-bg: #2e7d32;
@@ -66,6 +68,7 @@
     --rc-error-edge: #e0645a;
     --rc-warn-bg: #3d2f12;
     --rc-warn-edge: #e0a030;
+    --rc-warn-fg: #e0a030;
     --rc-success-bg: #1d3a22;
     --rc-success-edge: #5cb868;
     --rc-on-bg: #3f9e4d;
@@ -392,6 +395,18 @@
     /* The same flaw as the name cell: a break after every letter let the cell shrink to 48 px. */
     min-width: 12em;
     overflow-wrap: anywhere;
+}
+
+/* A successful run that may have left pages uncollected: the counts in the normal colour, then the warning. */
+#restcollector-inputs .rc-result-incomplete {
+    max-width: 36ch;
+    min-width: 12em;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-result-warning {
+    color: var(--rc-warn-fg);
+    font-weight: 600;
 }
 
 #restcollector-inputs .rc-result-none {

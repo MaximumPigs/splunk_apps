@@ -104,6 +104,50 @@ def test_the_first_run_sends_an_empty_state_and_the_second_the_saved_value(env):
     assert ok and since(second, 0) == "9" and store.state() == {"newest": 12}
 
 
+class Ordered(Transport):
+    """An API of six records that answers those whose value is after ``since``, two a page, in one order."""
+
+    def __init__(self, newest_first, values):
+        super().__init__()
+        self.newest_first = newest_first
+        self.values = values
+
+    def open(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        after = int(since(self, -1))
+        ids = sorted((n for n, value in enumerate(self.values, 1) if value > after), reverse=self.newest_first)
+        return reply_json({"items": [{"id": n, "epoch": self.values[n - 1]} for n in ids[:2]],
+                           "next": "more" if len(ids) > 2 else None})
+
+
+UNIQUE = (1, 2, 3, 4, 5, 6)
+LATEST_TIME = {"collect_params": PARAMS["collect_params"].replace("newest", "latestTime")}
+
+
+@pytest.mark.parametrize("state,newest_first,values,indexed", [
+    (PARAMS, False, UNIQUE, [1, 2, 3, 4, 5, 6]),
+    (PARAMS, True, UNIQUE, [6, 5]),
+    # Record 3 has the value of record 2, the last one of the first page: what comes after it is record 4.
+    (PARAMS, False, (1, 2, 2, 4, 5, 6), [1, 2, 4, 5, 6]),
+    # The default expressions save the end of the run, which is after every record left.
+    (LATEST_TIME, False, UNIQUE, [1, 2]),
+], ids=["oldest-first", "newest-first", "shared-value", "default-latestTime"])
+def test_pages_left_at_page_limit_are_reached_later_only_from_a_saved_value_oldest_first(
+        env, state, newest_first, values, indexed):
+    # The README's exception to "not collected later" (Pagination, Limits), and its limits.
+    params = dict(state, data_field="items", pagination_type="response_body", response_attribute="next",
+                  page_limit="1")
+    store, got, messages = Store(), [], []
+    for _ in range(4):
+        ok, writer, _ = tracked(env, Ordered(newest_first, values), params, store=store)
+        assert ok
+        got += [json.loads(event.data)["id"] for event in writer.events]
+        with open(os.path.join(env["checkpoints"], core.status_name(STANZA)), encoding="utf-8") as handle:
+            messages.append(core.decode_last_run(handle.read())["message"])
+    assert got == indexed
+    assert messages[0] == "Incomplete: stopped at page_limit" and messages[-1] == ""
+
+
 def test_a_value_that_went_backwards_does_not_move_a_greatest_key(env):
     store = Store()
     tracked(env, Transport(Reply(b'[{"epoch":50}]')), PARAMS, store=store)

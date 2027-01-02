@@ -259,6 +259,10 @@ class _Run(object):
         # The paging time limit of this run (a paginationcore.TimeLimit), or None for none: a
         # test run has its own, far shorter, limit.
         self.time_limit = time_limit
+        # The Stops that warn that pages may be left, for the last-run record: collect's in
+        # ``stops`` (one per discovered item that stopped), discover's own in ``discover_stop``.
+        self.stops = []
+        self.discover_stop = None
         # True only for a test run that hides values: its lines leave out an item's id.
         self.hide_values = False
 
@@ -505,6 +509,7 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         if isinstance(step, paging.Stop):
             if step.warning:
                 log.warning("collector %s: %s", run.name, step.reason)
+                run.stops.append(step)
             break
         if run.limits and run.limits.reached(pages):
             run.limits.stopped("collect_url", pages, progress.item)
@@ -581,6 +586,7 @@ def _discover_items(run, discover, name):
         if not more:
             if step.warning:
                 log.warning("collector %s: discover: %s", name, step.reason)
+                run.discover_stop = step
             break
         if run.limits and run.limits.reached(progress.page):
             run.limits.stopped("discover_url", progress.page)
@@ -659,6 +665,10 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     Never raises: the SDK would write ``str(exception)`` (and a traceback) to
     splunkd.log, and an exception's text can hold the URL.
 
+    A run that succeeds but stopped at a limit or a repeated next-page value,
+    where the API may have had more, says so in its last-run record, as well as
+    in the log (``paging.incomplete_text``).
+
     Events are written and flushed page by page. A failure part-way keeps the
     pages already indexed and does not move the range, so the next run covers
     it again: a window may be repeated but is never lost. A request built from
@@ -700,7 +710,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     redactor.clear()
 
     def record(ok, records=None, pages=None, message=""):
-        """Leave the last-run record the Inputs page shows. The message goes
+        """Leave the last-run record the Inputs page shows. The message says why a
+        run failed, or why a successful one may have left pages uncollected. It goes
         through the redactor first (it holds the secrets of this run). A record
         that cannot be written is a warning: it never changes the run's result."""
         try:
@@ -844,7 +855,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             extra = ", %s" % _count_text(pages, "page") if progress.paginating else ""
             log.info("collector %s: %s %s%s%s%s in %.1f s", name, method,
                      _count_text(count, "record"), extra, _retry_text(retried), _state_text(run), clock() - started)
-            record(True, count, pages if progress.paginating else None)
+            record(True, count, pages if progress.paginating else None,
+                   paging.incomplete_text(run.stops))
             return True
 
         progress.stage = "discover"
@@ -856,7 +868,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         if not items:
             save_state(path, latest)
             log.info("collector %s: discover found no items; nothing to collect", name)
-            record(True, 0)
+            record(True, 0, message=paging.incomplete_text(discover=run.discover_stop))
             return True
         progress.stage = "collect"
         failed, total, records, pages = _collect_items(run, settings, pagination, discover, items,
@@ -866,7 +878,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                    "are in restcollector.log" % (failed, total))
             return False
         save_state(path, latest)
-        record(True, records, pages if pagination.type != "none" else None)
+        record(True, records, pages if pagination.type != "none" else None,
+               paging.incomplete_text(run.stops, total, run.discover_stop))
         return True
     except retry.Stopped:
         log.warning("collector %s: stopped: Splunk asked the input to stop; the time range was "

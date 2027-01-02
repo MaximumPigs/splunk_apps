@@ -89,6 +89,27 @@ def test_a_failed_result_keeps_a_minimum_width_and_its_cap():
     assert "word-break" not in declarations
 
 
+def test_an_incomplete_result_keeps_a_minimum_width_and_its_cap():
+    declarations = _rule("#restcollector-inputs .rc-result-incomplete")
+    assert declarations["min-width"] == "12em"
+    assert declarations["overflow-wrap"] == "anywhere"
+    assert declarations["max-width"] == "36ch"
+    assert "word-break" not in declarations
+    # The counts stay in the normal text colour; only the warning has its own.
+    assert "color" not in declarations
+
+
+@pytest.mark.parametrize("theme", sorted(PALETTES))
+def test_the_warning_of_an_incomplete_run_is_readable_and_not_in_the_failed_colour(theme):
+    colours = palette(theme)
+    warning = _rule("#restcollector-inputs .rc-result-warning")
+    assert warning == {"color": "var(--rc-warn-fg)", "font-weight": "600"}
+    for background in ("--rc-bg", "--rc-hover"):
+        ratio = contrast(colours["--rc-warn-fg"], colours[background])
+        assert ratio >= 4.5, (background, ratio)
+    assert colours["--rc-warn-fg"] not in (colours["--rc-danger"], colours["--rc-fg"])
+
+
 def test_no_table_cell_is_allowed_to_shrink_to_a_letter_a_line():
     cells = re.compile(r"(^|[\s.])(th|td|rc-name|rc-result[\w-]*|rc-host|rc-account|rc-app)\b")
     for selectors, declarations in rules():

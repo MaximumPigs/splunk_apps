@@ -16,6 +16,7 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
+from splk import ux
 from splk.sandbox import write_user_prefs
 
 from restcollector_ui_helpers import APP, error_answer, is_disabled
@@ -394,6 +395,83 @@ def test_a_collector_name_is_not_broken_in_the_middle_of_a_word(sandbox, web, sh
     assert before >= 2, lines
     # The URL alone is longer than 36ch, so it is drawn over more than one line.
     assert holding_url >= 2, lines
+
+
+LIMIT_WARNING = "Incomplete: stopped at page_limit"
+# The longest message a run records: discover and its items, three causes.
+LONG_WARNING = ("Incomplete: discover stopped at discover_page_limit; 1000 of 1000 discovered items stopped "
+                "at the 600-second paging limit per run, page_limit or a repeated next-page value")
+
+
+def _stopped():
+    def row(name, ok, message, records=500, pages=50):
+        return {"name": name, "app": "restcollector", "enabled": True, "host": "api.example.com",
+                "interval": 300, "index": "main", "sourcetype": "restcollector", "account": "shop",
+                "last_run": {"finished": 1_700_000_000, "ok": ok, "records": records, "pages": pages,
+                             "message": message}}
+    return {"can_edit": True, "collectors": [
+        row("at_page_limit", True, LIMIT_WARNING),
+        row("many_causes", True, LONG_WARNING),
+        row("healthy", True, ""),
+        row("failing_collector", False, "the server answered HTTP 500 to the collect_url request",
+            None, None)]}
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_run_that_left_pages_uncollected_is_warned_about_on_its_row(sandbox, web, shot, theme):
+    # The page follows the signed-in user's saved theme over ``?theme=``, so a throwaway admin holds each one.
+    user, password = sandbox.create_user(roles=["admin"], label="rcui_stop_theme")
+    write_user_prefs(sandbox.client, user, {"theme": theme})
+    answer = _stopped()
+    try:
+        page = web.new_user_page(user, password)
+        page.route(ENDPOINT, lambda route: route.fulfill(status=200, content_type="application/json",
+                                                           body=json.dumps(answer)))
+        web.open_view(page, APP, VIEW, ready_selector=READY, settle_ms=500)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    cell = lambda name: _row(page, name).locator(".rc-result")  # noqa: E731
+    expect(cell("at_page_limit")).to_have_text("500 records, 50 pages. " + LIMIT_WARNING)
+    expect(cell("many_causes")).to_have_text("500 records, 50 pages. " + LONG_WARNING)
+    expect(cell("healthy")).to_have_text("500 records, 50 pages")
+    expect(cell("healthy")).to_have_class("rc-result rc-result-ok")
+    expect(cell("at_page_limit")).to_have_class("rc-result rc-result-incomplete")
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (theme == "dark"), classes
+
+    # The counts keep the row's colour; the warning has its own, which is not the failed one.
+    colour = "(e) => getComputedStyle(e).color"
+    warned = cell("at_page_limit").locator(".rc-result-warning")
+    assert cell("at_page_limit").evaluate(colour) == cell("healthy").evaluate(colour)
+    assert warned.evaluate(colour) not in (cell("healthy").evaluate(colour),
+                                            cell("failing_collector").evaluate(colour))
+    shot(page, "inputs-incomplete-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "inputs-incomplete-%s" % theme)
+    # On a hovered row too, whose background differs.
+    warned.hover()
+    ux.assert_accessible(page, APP, VIEW, "inputs-incomplete-hover-%s" % theme)
+
+    page.set_viewport_size({"width": 1024, "height": 900})
+    wrap = page.locator(ROOT + " .rc-table-wrap")
+    long_cell = cell("many_causes")
+    size = long_cell.evaluate("(c) => ({w: c.getBoundingClientRect().width, "
+                              "f: parseFloat(getComputedStyle(c).fontSize)})")
+    assert size["w"] >= 12 * size["f"], size
+    fits = long_cell.evaluate(_CAP)
+    assert fits["content"] <= fits["cap"] + 1, fits
+    lines = page.evaluate(_LINES, long_cell.element_handle())
+    assert "".join(lines) == "500 records, 50 pages. " + LONG_WARNING
+    assert len(lines) > 2, lines
+    # Every line but the last ends where a word does (a space, or the hyphen of "next-page").
+    assert all(line.endswith((" ", "-")) for line in lines[:-1]), lines
+    for row in wrap.locator("table").evaluate(_ROW_BOXES):
+        assert row[-2]["spill"] <= 0, row
+        for left, right in zip(row, row[1:]):
+            assert left["right"] <= right["left"] + 1, row
+    # The result column is past the edge at this width: scroll to it to see it. Only after the boxes
+    # are measured, as the name column stays in view and then lies over the columns scrolled under it.
+    wrap.evaluate("(w) => { w.scrollLeft = w.scrollWidth; }")
+    shot(page, "inputs-incomplete-narrow-%s" % theme)
 
 
 def test_a_list_too_wide_for_the_page_scrolls_in_its_own_box(open_view, page, shot):
