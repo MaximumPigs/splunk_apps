@@ -23,6 +23,7 @@ from fillcontinuous_core import (
     _month_of_day,
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
+    ClockSpan,
     FillContinuousError,
     all_time_note,
     bare_field_tokens,
@@ -5140,3 +5141,222 @@ def test_real_rows_leave_with_the_time_text_they_came_with():
     result = fill(rows, ["host"], span=0.25)
 
     assert [r["_time"] for r in result.records if r["count"] == "1"] == written
+
+
+# ---------------------------------------------------------------------------
+# A span with a snap: 1w@w1 (#524)
+# ---------------------------------------------------------------------------
+# What bin takes after the @ was read from the dev Splunk: a week snaps to a
+# weekday (w0 to w7, w and week), and it silently ignores any other text there,
+# which gives weeks that begin on another day. The sets are written out here, not
+# read from the command, so a snap it lost would be noticed.
+_WEEKDAY_SNAP_WORDS = ["w", "week", "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"]
+_SNAP_ENDING = "give the span without the @ part."
+_WEEK_SNAPS_SAID = "w or a day from w0 (Sunday) to w6 (Saturday)"
+
+
+@pytest.mark.parametrize("snap", _WEEKDAY_SNAP_WORDS)
+def test_a_week_takes_every_weekday_snap_bin_uses(snap):
+    span = parse_span("1w@" + snap)
+    assert span == 604800.0 and not isinstance(span, ClockSpan)
+    # The off-grid warning writes the span back, and without the weekday its
+    # bin advice would move the weeks to another day.
+    assert span_text(span) == "1w@" + snap
+
+
+@pytest.mark.parametrize("typed,width", [
+    ("w@w1", "1w"), ("2w@w1", "2w"), ("1week@w1", "1w"), ("1W@w1", "1w"),
+    ("1w @w1", "1w"), (" 1w@w1 ", "1w"), ("14d@w1", "14d"), ("2d@w2", "2d"),
+    ("1d@w", "1d"),
+])
+def test_a_weekday_snap_is_taken_in_every_spelling_of_the_width(typed, width):
+    assert parse_span(typed) == parse_span(width)
+    assert span_text(parse_span(typed)).endswith("@" + typed.strip().split("@")[1])
+
+
+@pytest.mark.parametrize("typed,plain", [
+    ("1d@d", "1d"), ("12h@d", "12h"), ("24h@d", "24h"), ("1h@h", "1h"),
+    ("30m@h", "30m"), ("1mon@mon", "1mon"), ("1q@q", "1q"), ("1y@y", "1y"),
+    ("1d@day", "1d"), ("1mon@month", "1mon"), ("90@s", "90"), ("1h@w1", "1h"),
+    ("500ms@s", "500ms"), ("1mon@w1", "1mon"), ("12mon@y", "12mon"),
+    ("1d@years", "1d"), ("h@qtr", "1h"),
+])
+def test_a_snap_that_adds_nothing_gives_the_span_without_it(typed, plain):
+    # The kind too: 24h@d stays a fixed length, as 24h is, and 12mon@y does not
+    # become 1y.
+    span, want = parse_span(typed), parse_span(plain)
+    assert span == want and type(span) is type(want), (span, want)
+
+
+@pytest.mark.parametrize("unit", _FIXED_SPELLINGS + [
+    unit for units in _UNIT_SPELLINGS.values() for unit in units])
+def test_a_span_not_in_weeks_takes_any_unit_of_a_second_or_more_as_its_snap(unit):
+    if unit in ("us", "ms", "cs", "ds"):
+        text = _refusal(parse_span, "1d@" + unit)
+        assert text.startswith("Could not read span") and text.endswith(_SNAP_ENDING), text
+    else:
+        assert parse_span("12h@" + unit) == 43200.0
+
+
+@pytest.mark.parametrize("snap", [
+    "w1+6h", "foo", "w8", "w9", "", "W1", "week1", "weeks", "w01", "mon", "d",
+    " w1", "w1-1d", "w1@w1", "+6h",
+])
+def test_a_week_refuses_a_snap_bin_would_ignore(snap):
+    for typed in ("1w@" + snap, "2w@" + snap, "w@" + snap):
+        # A trailing space is stripped before the @ is looked at.
+        text = _refusal(parse_span, typed)
+        assert text.startswith("Could not read span '%s'." % typed.strip()), text
+        assert _WEEK_SNAPS_SAID in text and text.endswith(_SNAP_ENDING), text
+        assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+
+
+@pytest.mark.parametrize("typed", [
+    "1d@d+6h", "1d@foo", "1d@", "1mon@w8", "1h@h+5m", "24h@D", "1y@", "1d@ d",
+    "1d@d@d",
+])
+def test_any_other_span_refuses_a_snap_that_is_no_unit(typed):
+    text = _refusal(parse_span, typed)
+    assert text.startswith("Could not read span '%s'." % typed), text
+    assert "it takes one unit, such as d, w1 or mon" in text, text
+    assert text.endswith(_SNAP_ENDING), text
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+
+
+@pytest.mark.parametrize("typed,said", [
+    ("@w1", "Use a number followed by a unit"),
+    ("@", "Use a number followed by a unit"),
+    ("1.2.3h@d", "Use a number followed by a unit"),
+    ("1x@w1", "Unknown span unit 'x'"),
+    ("1ns@d", "Unknown span unit 'ns'"),
+    ("5mon@mon", "is not a calendar span Splunk's bin makes"),
+    ("5mon@foo", "is not a calendar span Splunk's bin makes"),
+    ("0d@d", "must be greater than zero"),
+    ("9" * 400 + "w@w1", "is too large"),
+])
+def test_a_span_that_is_wrong_before_the_at_is_told_so_first(typed, said):
+    text = _refusal(parse_span, typed)
+    assert said in text, text
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+
+
+@pytest.mark.parametrize("typed", [
+    width + "@" + snap
+    for width in ("1w", "1d", "1mon", "9" * 300 + "x", "1" * 300 + "mon")
+    for snap in ("x" * 300, "\U0001d7d7" * 300, "a\nb{0}" * 100)
+], ids=lambda typed: ascii(typed[:6] + typed.split("@")[1][:4]))
+def test_every_snap_refusal_fits_what_splunkd_shows(typed):
+    text = _refusal(parse_span, typed)
+    assert "\n" not in text
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+    if typed.startswith(("1w@", "1d@", "1mon@")):
+        assert text.endswith(_SNAP_ENDING), text
+
+
+@pytest.mark.parametrize("typed", [
+    "1w@" + "w" * 10 ** 6, "1w" + " " * 10 ** 6 + "@w1!", "@" * 10 ** 6,
+    "1w" + " " * 10 ** 6 + "!@w1",
+], ids=["long-snap", "spaces-before-at", "only-ats", "spaces-then-bang"])
+def test_parse_span_reads_a_long_span_with_a_snap_in_linear_time(typed):
+    started = time.process_time()
+    _refusal(parse_span, typed)
+    assert time.process_time() - started < 2.0
+
+
+@pytest.mark.parametrize("typed,plain", [
+    ("1w@" + snap, "1w") for snap in _WEEKDAY_SNAP_WORDS] + [
+    ("1d@d", "1d"), ("2d@w2", "2d"), ("12h@d", "12h"), ("24h@d", "24h"), ("1h@h", "1h"),
+    ("30m@h", "30m"), ("1mon@mon", "1mon"), ("1q@q", "1q"), ("1y@y", "1y"),
+])
+def test_the_filled_rows_are_those_of_the_span_without_the_snap(typed, plain):
+    span = parse_span(plain)
+    width = span.months * 30 * 86400 if plain[-1] in "nqy" else span
+    first = _at("london", 2026, 3, 30)
+    rows = [{"_time": str(first), "host": "a"}]
+    want, got = (fill([dict(row) for row in rows], ["host"], span=parse_span(text),
+                      range_start=first - 3 * width, range_end=first + 3 * width,
+                      utc_offset=_calendar_zone("london"))
+                 for text in (plain, typed))
+    assert got.records == want.records and len(got.records) > 3, got.records
+
+
+def _london_rows(days):
+    return [{"_time": str(_at("london", 2026, month, day)), "host": "a", "count": "1"}
+            for month, day in days]
+
+
+def test_weekly_rows_binned_on_mondays_are_filled_at_1w_w1_across_the_clock_change():
+    rows = _london_rows([(3, 16), (3, 23), (4, 6)])
+    result = fill(rows, ["host"], span=parse_span("1w@w1"),
+                  utc_offset=parse_splunk_tz(_captured_tz("london")))
+    assert _times(result) == [_at("london", 2026, month, day)
+                              for month, day in ((3, 16), (3, 23), (3, 30), (4, 6))]
+    assert (result.filled_count, result.off_grid_count) == (1, 0)
+
+
+def test_one_monday_row_is_extended_on_mondays_by_start_and_end():
+    rows = _london_rows([(3, 30)])
+    result = fill(rows, ["host"], span=parse_span("1w@w1"),
+                  range_start=_at("london", 2026, 3, 16),
+                  range_end=_at("london", 2026, 4, 14),
+                  utc_offset=parse_splunk_tz(_captured_tz("london")))
+    assert _times(result) == [_at("london", 2026, month, day) for month, day in
+                              ((3, 16), (3, 23), (3, 30), (4, 6), (4, 13))]
+
+
+def test_the_rows_not_the_snap_decide_the_weekday():
+    # Wednesdays, as bin span=1w could give them, filled at 1w@w1.
+    rows = _london_rows([(3, 18), (4, 8)])
+    offset = parse_splunk_tz(_captured_tz("london"))
+    snapped = fill(rows, ["host"], span=parse_span("1w@w1"), utc_offset=offset)
+    plain = fill(rows, ["host"], span=parse_span("1w"), utc_offset=offset)
+    assert _times(snapped) == [_at("london", 2026, month, day)
+                               for month, day in ((3, 18), (3, 25), (4, 1), (4, 8))]
+    assert snapped.records == plain.records
+    assert snapped.off_grid_count == 0
+
+
+def test_the_off_grid_warning_keeps_the_weekday_in_its_bin_advice():
+    pair = (1767225600, 1767312000)
+    said = off_grid_message(pair, 1, parse_span("1w@w1"), False)
+    assert "a whole number of span=1w@w1 apart" in said, said
+    assert said.endswith(
+        "Run bin _time span=1w@w1 before stats, or match the span to the bin."), said
+    assert off_grid_message(pair, 1, parse_span("1w"), False).endswith(
+        "Run bin _time span=1w before stats, or match the span to the bin.")
+
+
+@pytest.mark.parametrize("typed,written", [
+    ("2d@w2", "2d@w2"), ("14d@w1", "2w@w1"), ("7d@w", "1w@w"),
+    # Not whole days: written in hours, where a weekday would mean nothing.
+    ("2.5d@w7", "60h"), ("1.5w@w1", "252h"),
+])
+def test_a_snap_is_written_back_only_on_days_and_weeks(typed, written):
+    assert span_text(parse_span(typed)) == written
+    # What is written is a span the command takes, so it can be typed here too.
+    assert parse_span(written) == parse_span(typed)
+
+
+@pytest.mark.parametrize("typed", [
+    "1w@mon", "h@foo", "w@d", "1us@d+6h", "0.000001s@", "1y@ d", "12mon@W1",
+    "9" * 300 + "w@foo", "9" * 300 + "s@foo",
+], ids=lambda typed: typed[-12:])
+def test_leaving_the_at_part_out_gets_past_the_refusal(typed):
+    assert _refusal(parse_span, typed).endswith(_SNAP_ENDING)
+    parse_span(typed.split("@")[0])
+
+
+@pytest.mark.parametrize("width", ["30s", "5m", "12h", "1d", "3d", "1mon", "2q", "5y"])
+def test_the_snaps_the_refusal_names_are_taken(width):
+    assert "such as d, w1 or mon" in _refusal(parse_span, width + "@foo")
+    for snap in ("d", "w1", "mon"):
+        assert parse_span("%s@%s" % (width, snap)) == parse_span(width)
+
+
+@pytest.mark.parametrize("typed", [
+    "9" * 300 + "w@week", "0." + "0" * 30 + "1d@w1", "1.00001w@week", "2.5d@w7",
+])
+def test_the_off_grid_warning_for_an_odd_span_with_a_snap_fits(typed):
+    span = parse_span(typed)
+    said = off_grid_message((-1.7e308, 1.7e308), 10 ** 12, span, False)
+    assert _bytes(said) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(said), said)

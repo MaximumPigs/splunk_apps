@@ -471,3 +471,33 @@ def test_the_warnings_for_rows_without_a_time_are_quoted_as_the_command_writes_t
     assert "`strptime` leaves `_time` empty, which gives this warning too" in text
     assert "bin or stats before this command" not in text
     assert "Run `bin` or `stats`" not in text
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS + [
+    ("apps", "fillcontinuous", "bin", "fillcontinuous.py")],
+    ids=["readme", "listing", "searchbnf", "option-help"])
+def test_the_published_texts_say_span_takes_a_snap(path):
+    assert "1w@w1" in _flat(path), path
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS[:2], ids=["readme", "listing"])
+def test_the_published_texts_say_what_a_snap_does_and_which_are_refused(path):
+    from fillcontinuous_core import FillContinuousError, parse_span
+
+    text = _flat(path)
+    assert "the real rows decide the weekday" in text.replace("*", ""), path
+    for snap in ("1w@w1+6h", "1w@mon"):
+        with pytest.raises(FillContinuousError):
+            parse_span(snap)
+        assert "`%s`" % snap in text, (path, snap)
+    with pytest.raises(FillContinuousError) as refused:
+        parse_span("1w@mon")
+    assert "`%s`" % refused.value in text, path
+
+
+def test_the_listing_says_to_correct_a_refused_snap_in_bin_too():
+    # bin takes 1w@mon and ignores it, so a person told only to leave the snap
+    # out of this command would keep weeks that begin on the wrong day.
+    text = _flat(_CALENDAR_DOCS[1])
+    assert "When `bin` was given the same snap, correct it there too" in text
+    assert "leave it out here and keep it in `bin`" not in text

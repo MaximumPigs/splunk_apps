@@ -758,6 +758,101 @@ def test_a_millisecond_span_may_be_a_unit_alone(splunk):
     assert alone == one
 
 
+# A span with a snap (#524). London over the clocks going forward on Sunday 29
+# March 2026. The expected buckets are bin's own, from an event every hour
+# between the two that are filled. bin counts the buckets of several days or
+# weeks from the search's earliest time, so every search compared has the same.
+def _every_hour(first, last):
+    return ("| makeresults count=3000 | streamstats count as n "
+            "| eval _time=strptime(\"%s 12:00\", \"%%F %%H:%%M\") + (n - 1) * 3600 "
+            "| where _time <= strptime(\"%s 12:00\", \"%%F %%H:%%M\")" % (first, last))
+
+
+def _binned_by_splunk(splunk, first, last, span, window):
+    rows = splunk.oneshot(
+        _every_hour(first, last) + " | bin _time span=%s | stats count by _time" % span
+        + " | eval day=strftime(_time, \"%F %T\") | table day", **window)
+    return [row["day"] for row in rows]
+
+
+@pytest.mark.parametrize("span,first,last", [
+    ("1w@w1", "2026-03-17", "2026-04-08"),
+    ("2w@w1", "2026-03-03", "2026-04-28"),
+    ("1w@w6", "2026-03-17", "2026-04-08"),
+    ("1w@week", "2026-03-17", "2026-04-08"),
+    ("2d@w2", "2026-03-25", "2026-04-04"),
+    ("12h@d", "2026-03-28", "2026-03-30"),
+    ("24h@d", "2026-03-27", "2026-04-01"),
+    ("1mon@mon", "2026-01-10", "2026-04-06"),
+])
+def test_a_span_with_a_snap_fills_where_bin_puts_the_buckets(splunk, span, first, last):
+    window = {"earliest": str(JAN_2026), "latest": str(DEC_2026), "tz": "Europe/London"}
+    said, rows = _warned(
+        splunk, _filled(_events_on((first, 1), (last, 2)), span) + SHOWN, **window)
+    assert said == [], said
+    days = [row["day"] for row in rows]
+    assert days == _binned_by_splunk(splunk, first, last, span, window), days
+    assert len(days) > 2 and [v for v in _values(rows) if v is not None] == [1, 2], rows
+    if span == "1w@w1":
+        # Mondays, the one with no event included, each at local midnight.
+        assert days == ["2026-03-%d 00:00:00" % d for d in (16, 23, 30)] + [
+            "2026-04-06 00:00:00"], days
+
+
+def test_one_monday_row_is_extended_on_mondays_across_the_clock_change(splunk):
+    # 00:00 local on 16 March (GMT) and 14 April (BST).
+    window = "start=1773619200 end=1776121200"
+    rows = splunk.oneshot(
+        _filled(_events_on(("2026-03-31", 5)), "1w@w1", window) + SHOWN, tz="Europe/London")
+    assert [row["day"] for row in rows] == [
+        "2026-03-16 00:00:00", "2026-03-23 00:00:00", "2026-03-30 00:00:00",
+        "2026-04-06 00:00:00", "2026-04-13 00:00:00"], rows
+    assert _values(rows) == [None, None, 5, None, None], rows
+
+
+def test_rows_binned_at_plain_1w_keep_their_day_at_1w_w1_without_a_warning(splunk):
+    events = _events_on(("2026-03-18", 1), ("2026-04-08", 2))
+    rows_spl = events + " | bin _time span=1w | stats sum(v) as v by _time host"
+    # From 00:00 on Wednesday 18 March 2026, so that bin's plain weeks begin on
+    # Wednesdays whatever day the test runs on.
+    window = {"earliest": "1773792000", "latest": str(DEC_2026), "tz": "Europe/London"}
+    plain = _warned(splunk, rows_spl + " | fillcontinuous span=1w by host" + SHOWN, **window)
+    snapped = _warned(
+        splunk, rows_spl + " | fillcontinuous span=1w@w1 by host" + SHOWN, **window)
+    assert snapped == plain and snapped[0] == [], (snapped, plain)
+    assert [row["day"] for row in snapped[1]] == [
+        "2026-03-18 00:00:00", "2026-03-25 00:00:00", "2026-04-01 00:00:00",
+        "2026-04-08 00:00:00"], snapped
+
+
+@pytest.mark.parametrize("span", ["1w@w1+6h", "1w@mon"])
+def test_a_snap_the_command_does_not_take_is_refused_whole(splunk, span):
+    text, rows = _refusal(
+        splunk, _events_on(("2026-03-17", 1)) + " | fillcontinuous span=%s by host" % span,
+        tz="Europe/London")
+    assert rows == [], rows
+    assert _command_message(text).rstrip() == (
+        "Could not read span '%s'. After the @, a span in weeks takes w or a day from w0 "
+        "(Sunday) to w6 (Saturday), with no offset. Or give the span without the @ part."
+        % span), text
+
+
+def test_the_bin_advice_for_a_span_with_a_snap_keeps_the_mondays(splunk):
+    events = _events_on(("2026-03-16", 1), ("2026-03-25", 2), ("2026-04-08", 3))
+    said, _ = _warned(
+        splunk, events + " | bin _time span=1d | stats sum(v) as v by _time host "
+        "| fillcontinuous span=1w@w1 by host", "Europe/London")
+    assert len(said) == 1, said
+    advised = re.search(r"Run bin _time span=(\S+) before stats", said[0])
+    assert advised and advised.group(1) == "1w@w1", said
+    said, rows = _warned(
+        splunk, events + " | bin _time span=%s | stats sum(v) as v by _time host "
+        "| fillcontinuous span=1w@w1 by host" % advised.group(1) + SHOWN, "Europe/London")
+    assert said == [] and [(row["day"], row["v"]) for row in rows] == [
+        ("2026-03-16 00:00:00", "1"), ("2026-03-23 00:00:00", "2"),
+        ("2026-03-30 00:00:00", "0"), ("2026-04-06 00:00:00", "3")], (said, rows)
+
+
 def test_a_span_that_is_no_unit_is_refused_with_the_units_listed(splunk):
     text, rows = _refusal(splunk, SPARSE + " | fillcontinuous span=abc by host")
     assert rows == [], rows
@@ -766,9 +861,9 @@ def test_a_span_that_is_no_unit_is_refused_with_the_units_listed(splunk):
         "m (minutes), h, d, w, mon, q and y."), text
 
 
-def _warned(splunk, spl, tz):
+def _warned(splunk, spl, tz, earliest="-24h", latest="now"):
     """(the command's warnings and errors, the result rows) of a search that runs."""
-    body = _run(splunk, spl, earliest="-24h", latest="now", tz=tz)
+    body = _run(splunk, spl, earliest=earliest, latest=latest, tz=tz)
     said = [m.get("text", "") for m in body.get("messages", [])
             if m.get("type") in ("WARN", "ERROR", "FATAL")]
     return said, body.get("results", [])

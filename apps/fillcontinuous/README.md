@@ -90,7 +90,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). From 1.1.50 a unit may stand alone and means one of it, as in `bin`: `h` is `1h`, `d` is `1d` and `mon` is `1mon`. When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
+| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). From 1.1.50 a unit may stand alone and means one of it, as in `bin`: `h` is `1h`, `d` is `1d` and `mon` is `1mon`. From 1.1.51 a snap such as `1w@w1` may follow (see A span with a snap). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. Over events, Splunk's own event fields are left empty instead (see Behaviour worth knowing). |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (some searches have none, such as a real-time one: see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
@@ -356,6 +356,28 @@ grid for rows binned at `24h`). A search with
 no daylight saving is unaffected either way. A note is written to the command's
 `search.log`; nothing is shown in Splunk Web.
 
+### A span with a snap
+
+From 1.1.51 `span` takes a snap after an `@`, as `bin` and `timechart` do:
+`1w@w1` is weeks that begin on Monday. The command checks the snap and places
+no row by it. Added buckets are counted from the real rows, as for any span, so
+**the real rows decide the weekday**. Give `span=1w@w1` to `bin` and to this
+command. Rows binned with `span=1w` that begin on another day stay on that day
+when they are filled with `span=1w@w1`, and no warning says so.
+
+- A span typed in `w`, `week` or `weeks` takes `@w0` (Sunday) to `@w6` (Saturday), and `@w`, `@week` or
+  `@w7`, which are Sunday too.
+- Any other span takes `@w0` to `@w7` or a unit of a second or more (`s`, `m`,
+  `h`, `d`, `w`, `mon`, `q`, `y` and their longer spellings), as in `1d@d`,
+  `1mon@mon` or `1q@q`. `12h@d` and `24h@d` are fixed lengths, as `12h` and `24h`
+  are: `24h@d` is not a local day.
+- Write the snap in lower case. An offset (`1w@w1+6h`), an empty snap and any
+  other text are refused, and so is a weeks' snap that names no weekday (`1w@mon`,
+  `1w@d`, `1w@W1`, `1w@week1`). `bin` runs these and ignores the snap without a
+  word, so the weeks need not begin on the day meant. The search stops, for
+  example with
+  `Could not read span '1w@mon'. After the @, a span in weeks takes w or a day from w0 (Sunday) to w6 (Saturday), with no offset. Or give the span without the @ part.`
+
 ### When `span` is left out
 
 The span is worked out from the gaps between the distinct times in the results,
@@ -549,7 +571,9 @@ them too.
   quarter or year, the warning names that calendar span first (see Months,
   quarters and years). From 1.1.36 a span typed in `h` or a shorter unit is never
   written in `d` or `w` (`24h` stays `24h`, as `bin _time span=1d` makes other
-  buckets). The span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`, and
+  buckets). A weekday snap stays on a span the warning writes in `d` or `w`, so
+  following `Run bin _time span=1w@w1 before stats` keeps the weeks on Monday.
+  The span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`, and
   `100us` for a span that is a whole number of microseconds but not of
   milliseconds, which an inferred span from rows with microsecond timestamps can
   be; `bin` refuses a decimal such as `0.0001s`). `bin` takes a part

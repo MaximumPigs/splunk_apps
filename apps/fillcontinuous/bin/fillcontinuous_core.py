@@ -165,6 +165,13 @@ _UNIT_SECONDS = {
     "w": 604800, "week": 604800, "weeks": 604800,
 }
 
+# What may follow the @ of a span. Case matters, as it does to bin there, and bin
+# silently ignores any other text: 1w@mon or 1w@w1+6h gave weeks that begin on
+# another day (dev Splunk). So a week takes a weekday only (w and week are
+# Sunday, as w0 and w7 are). Any other span may also name any unit of a second or
+# more; apart from w and week, such a unit moved none of its buckets in bin.
+_WEEKDAY_SNAPS = frozenset(["w", "week"] + ["w%d" % day for day in range(8)])
+
 # Dimensionless slack for a bucket count, as opposed to the tolerance used when
 # comparing timestamps. Keeps an exact multiple such as 300/100 from flooring to
 # 2 because the division landed on 2.9999999996.
@@ -199,6 +206,9 @@ _CALENDAR_MULTIPLES = {
     "y": (12, range(1, 71)),
 }
 
+_SNAPS = _WEEKDAY_SNAPS.union(
+    _CALENDAR_UNITS, (unit for unit, seconds in _UNIT_SECONDS.items() if unit and seconds >= 1))
+
 # ``text`` is the span as bin reads it, for messages; ``years`` says buckets
 # begin in January (1y), not in the earliest row's month (12mon).
 CalendarSpan = collections.namedtuple("CalendarSpan", ["text", "months", "years"])
@@ -213,6 +223,22 @@ class ClockSpan(float):
     """
 
     __slots__ = ()
+
+
+class WeekdaySpan(float):
+    """A span's seconds, typed in days or weeks with a snap to a weekday (1w@w1).
+
+    The snap places no row, as the grid is counted from the real ones. Only
+    span_text reads it, to write the span back for bin.
+    """
+
+    __slots__ = ("snap",)
+
+    def __new__(cls, seconds, snap):
+        span = super().__new__(cls, seconds)
+        span.snap = snap
+        return span
+
 
 FillResult = collections.namedtuple(
     "FillResult",
@@ -1111,13 +1137,37 @@ def parse_span(text):
     The seconds of a span typed in a unit shorter than a day, or in none, are a
     ClockSpan.
 
-    Raises FillContinuousError for unparseable input and for a multiple of a
-    calendar unit that bin does not make.
+    A snap (1w@w1) is checked and then places no row: the grid is counted from
+    the real rows, which bin has already put where the snap says. Only a weekday
+    snap on days or weeks is kept, in a WeekdaySpan.
+
+    Raises FillContinuousError for unparseable input, for a multiple of a
+    calendar unit that bin does not make and for a snap that is not one of
+    _SNAPS (for weeks, of _WEEKDAY_SNAPS).
     """
     if text is None:
         raise FillContinuousError("A span is required but none was given.")
 
-    match = _SPAN_PATTERN.match(str(text).strip())
+    width, at, snap = str(text).strip().partition("@")
+    span, unit = _parse_width(width.rstrip(), text)
+    # Checked after the width, whose own refusals say more than one about the @.
+    if at:
+        weeks = _UNIT_SECONDS.get(unit) == 7 * _DAY_SECONDS
+        if snap not in (_WEEKDAY_SNAPS if weeks else _SNAPS):
+            raise FillContinuousError(
+                "Could not read span '%s'. After the @, %s, with no offset. Or give the "
+                "span without the @ part." % (
+                    shown(text),
+                    "a span in weeks takes w or a day from w0 (Sunday) to w6 (Saturday)"
+                    if weeks else "it takes one unit, such as d, w1 or mon"))
+    if snap in _WEEKDAY_SNAPS and not isinstance(span, (CalendarSpan, ClockSpan)):
+        return WeekdaySpan(span, snap)
+    return span
+
+
+def _parse_width(width, text):
+    """(the span, its unit) for a span without its snap; ``text`` is all that was typed."""
+    match = _SPAN_PATTERN.match(width)
     if match is None:
         raise FillContinuousError(
             "Could not read span '%s'. Use a number followed by a unit, "
@@ -1134,7 +1184,7 @@ def parse_span(text):
         digits = magnitude.lstrip("0")
         for count in multiples:
             if digits == str(count):
-                return CalendarSpan("%d%s" % (count, unit), count * months, unit == "y")
+                return CalendarSpan("%d%s" % (count, unit), count * months, unit == "y"), unit
         raise FillContinuousError(
             "Span '%s' is not a calendar span Splunk's bin makes. Use 1, 2, 3, 4, 6 "
             "or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with y, for example "
@@ -1160,7 +1210,7 @@ def parse_span(text):
             "Span '%s' is too large. Use a number followed by a unit, for "
             "example 30s, 5m, 1h or 1d." % (shown(text),)
         )
-    return seconds if _UNIT_SECONDS[unit] >= _DAY_SECONDS else ClockSpan(seconds)
+    return (seconds if _UNIT_SECONDS[unit] >= _DAY_SECONDS else ClockSpan(seconds)), unit
 
 
 # A smallest gap of this or less is taken for chance, not the bin: busy
@@ -2793,7 +2843,8 @@ def span_text(span):
     """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms, 0.0004 400us.
 
     A ClockSpan is never written in days or weeks: bin puts 1d and 24h buckets
-    in different places.
+    in different places. A WeekdaySpan keeps its snap (1w@w1), without which bin
+    would begin its weeks on another day.
     """
     if float(span).is_integer() and span > 0:
         whole = int(span)
@@ -2801,7 +2852,9 @@ def span_text(span):
             if isinstance(span, ClockSpan) and seconds >= _DAY_SECONDS:
                 continue
             if whole % seconds == 0:
-                return shown("%d%s" % (whole // seconds, unit))
+                # Not after hours (2.5d is 60h), where bin ignores it.
+                snap = "@" + span.snap if isinstance(span, WeekdaySpan) and unit in "wd" else ""
+                return shown("%d%s%s" % (whole // seconds, unit, snap))
     milliseconds = span * 1000
     if milliseconds >= 1 and abs(milliseconds - round(milliseconds)) <= 1e-9 * milliseconds:
         return shown("%dms" % round(milliseconds))
