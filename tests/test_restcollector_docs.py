@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import restcollector as rc
 import restcollector_auth_core as auth_core
 import restcollector_core as core
 import restcollector_discovercore as discovercore
@@ -123,6 +124,7 @@ def expected_limits():
         "Saved state": ["%d keys" % statecore.MAX_KEYS,
                         "%s characters a value" % number(statecore.MAX_VALUE_CHARS),
                         "%d KB a record" % (statecore.MAX_RECORD_BYTES // 1024)],
+        "Search for a key with a dot in its name": ["%s keys tried in one read" % number(templatecore.MAX_PATH_TRIES)],
         "A placeholder in a template": [number(templatecore.MAX_PLACEHOLDER_LENGTH) + " characters",
                                         "%d placeholders" % templatecore.MAX_PLACEHOLDERS],
         "What one filter produces": ["%s characters" % number(templatecore.MAX_RENDERED_LENGTH)],
@@ -529,3 +531,74 @@ def test_the_readme_says_how_a_private_key_block_is_hidden():
     url = "https://h.example/p?k=" + urllib.parse.quote_plus(block())
     assert testruncore.mask_url(url, nothing) == url
     assert testruncore.hide_text(block(), nothing, "text/plain") == mask
+
+
+def test_a_key_with_a_dot_in_its_name_is_explained_where_it_is_typed():
+    settings = section("Settings")
+    assert "`@odata.nextLink`" in settings and "`meta.@odata.count`" in settings
+    assert "cannot name a key with a dot" in " ".join(settings.split())
+    assert "response_attribute = @odata.nextLink" in section("Pagination")
+    assert "`nextLink=<value>`" in section("Pagination")
+    assert "a key with a dot in its name cannot be named" in " ".join(section("Templates and conditions").split())
+    assert "@odata.nextLink" in (APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8")
+    for setting in ("response_attribute", "discover_response_attribute"):
+        assert "@odata.nextLink" in schema.setting(setting)["help"]
+    for setting in ("data_field", "discover_data_field"):
+        assert "a key with a dot in its name" in schema.setting(setting)["help"]
+
+
+def test_the_readme_spec_and_help_say_which_order_greatest_and_least_need():
+    """#516: a failed run saves such a key only for records that came in that order."""
+    readme = " ".join(README.split())
+    spec = " ".join((APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8").replace("\n*", "\n").split())
+    assert "the smallest (oldest) first for `greatest`, the largest first for `least`" in readme
+    for text in (spec, schema.setting("state_merge_expression")["help"]):
+        assert "greatest needs an API that lists the smallest (oldest) value first and least one that " \
+               "lists the largest first" in text
+    for said in ("**What a failed run does not save.**", "The example below asks for `order=asc`",
+                 "the records read before it do not show that the API lists the smallest value first",
+                 "one line per key, with the number of items when there is more than one"):
+        assert said in readme
+
+
+def test_the_readme_quotes_what_the_inputs_page_says_of_a_run_that_stopped_early():
+    def stop(at, certain=True):
+        return paginationcore.Stop("", True, at, certain)
+
+    flat = " ".join(README.split())
+    page, ceiling = stop("page_limit"), stop("the %d-page ceiling per run" % paginationcore.MAX_PAGES_PER_RUN)
+    limit = stop("the %d-second paging limit per run" % paginationcore.MIN_RUN_PAGING_SECONDS)
+    for text in (
+            paginationcore.incomplete_text([page]),
+            paginationcore.incomplete_text([ceiling]),
+            paginationcore.incomplete_text([limit]),
+            paginationcore.incomplete_text([stop("a repeated next-page value", False)]),
+            paginationcore.incomplete_text([page] * 3, 12),
+            paginationcore.incomplete_text(discover=stop("discover_page_limit"))):
+        assert "`%s`" % text in flat, text
+    both = paginationcore.incomplete_text([page, limit], 2)
+    assert "`... %s`" % both[both.index("stopped"):] in flat, both
+
+
+def test_the_readme_limits_which_saved_value_reaches_the_pages_left_at_a_limit():
+    # The behaviour itself: test_pages_left_at_page_limit_are_reached_later_only_from_a_saved_value_oldest_first.
+    flat = " ".join(README.split())
+    for said in ("for what comes after a saved value read from the records themselves",
+                 "has the same value as that last one is skipped",
+                 "The default saved value, `latestTime`, does not reach those pages: it is the end of the run",
+                 "The default `latestTime` is not such a value"):
+        assert said in flat, said
+
+
+def test_the_readme_quotes_the_note_of_a_first_response_with_nothing_at_the_attribute():
+    limits = rc.Limits(2)
+    limits.absent("collect_url", "response_attribute")
+    assert '"%s"' % limits.hints[0] in " ".join(section("Test run").split())
+
+
+def test_the_readme_quotes_the_notes_of_records_against_a_keys_order():
+    said = " ".join(section("Test run").split())
+    order = statecore.order_note("newest", "greatest", {"number"})
+    text = statecore.order_note("newest", "greatest", {"text"})[len(order) + 1:]
+    for quoted in (order, text, statecore.order_note("newest", "greatest", {"mixed"})):
+        assert '"%s"' % quoted in said, quoted

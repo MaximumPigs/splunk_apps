@@ -223,6 +223,16 @@ def test_a_run_that_worked_shows_its_records_and_time(collector, splunk, mock_ur
     assert abs(last["finished"] - time.time()) < 3600
 
 
+def test_a_run_stopped_at_the_page_limit_succeeds_and_says_so(collector, splunk, mock_url):
+    c = collector(collect_url="%s/records?total=12&limit=5" % mock_url, data_field="items",
+                  pagination_type="response_body", response_attribute="next_url", page_limit="1",
+                  interval="3600")
+    last = wait_for_last_run(splunk, c.stanza)
+    assert last["ok"] is True and last["records"] == 5 and last["pages"] == 1
+    assert last["message"] == "Incomplete: stopped at page_limit"
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in json.dumps(last)
+
+
 def test_a_run_that_failed_shows_the_reason_and_no_address_or_credential(collector, splunk, mock_url):
     c = collector(collect_url="%s/status/500?marker=%s" % (mock_url, MARKER), interval="3600",
                   retry_type="disabled")

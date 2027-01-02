@@ -111,6 +111,41 @@ def test_a_paged_collect_stops_after_two_pages_and_says_so(collector, clone_of, 
     assert answer["cut_short"] == ["Stopped after 2 pages of collect_url: the run would ask for page 3."]
 
 
+def test_a_mistyped_next_page_attribute_is_noted_and_a_null_value_at_the_right_one_is_not(mock_url, splunk):
+    note = ("Paging stopped after page 1 of collect_url: the first response had nothing at response_attribute. "
+            "This may be the only page; if the API has more, check response_attribute.")
+    paging = {"pagination_type": "response_body"}
+    answer = post_test(splunk, settings=dict(paging, collect_url="%s/records?total=70&limit=30" % mock_url,
+                                             data_field="items", response_attribute="next_ur"))
+    assert answer["ok"] is True, answer["message"]
+    assert len(answer["exchanges"]) == 1 and answer["records_total"] == 30
+    assert answer["notes"] == [note, "20 of 30 records are shown."]
+    assert answer["cut_short"] == []
+    # With data_field blank the record is the body itself, which shows the premise: the mock's only
+    # page holds next_url, as null. The name is right there, so there is nothing to note.
+    answer = post_test(splunk, settings=dict(paging, collect_url="%s/records?total=2" % mock_url,
+                                             data_field="", response_attribute="next_url"))
+    assert answer["ok"] is True, answer["message"]
+    [record] = answer["records"]
+    assert '"next_url": null' in record["text"], record["text"]
+    assert answer["notes"] == [] and answer["cut_short"] == []
+
+
+def test_records_against_a_least_keys_order_are_noted_and_in_order_for_greatest_are_not(mock_url, splunk):
+    answer = post_test(splunk, settings={"collect_url": "%s/records?total=5" % mock_url, "data_field": "items",
+                                         "state_tracking": "true", "state_update_expression": "high=epoch,low=epoch",
+                                         "state_merge_expression": "high=greatest,low=least"})
+    # The premise: the mock lists the oldest first, which is greatest's order and against least's.
+    epochs = [json.loads(record["text"])["epoch"] for record in answer["records"]]
+    assert len(epochs) == 5 and epochs == sorted(set(epochs)), epochs
+    assert answer["ok"] is True and answer["message"] == "Test finished: 1 request, 5 records."
+    assert answer["notes"] == [
+        "State key low: the records are not in the order least needs: the largest value first, over all pages. In "
+        "another order, a run that fails part-way or stops at a page limit can make the next run skip records or "
+        "collect some again. Ask the API for that order, for example with a sort parameter."]
+    assert answer["cut_short"] == [] and answer["messages"] == []
+
+
 def test_a_failing_answer_shows_its_status_and_every_retry_is_marked(collector, clone_of, mock_url, splunk):
     source = collector(collect_url="%s/status/503" % mock_url, retry_type="static", retry_codes="503",
                        retry_limit="1", retry_interval_ms="100")

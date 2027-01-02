@@ -93,6 +93,11 @@ data_field = <string>
 * The key, as a dotted path (for example data.items), that holds the records in a
 * JSON response. A number in the path picks a list element. Blank: the body itself is
 * the array of records, or the single record.
+* The path is read level by level; only when that finds nothing are keys with a dot in
+* their name tried, so such a key can be typed as it is (that search stops when one read
+* has tried 1024 keys). The same holds for response_attribute (response_body), total_record_field,
+* total_page_field, their discover_ copies, discover_data_field, discover_item_field
+* and the paths in state_update_expression.
 
 pagination_type = none | response_body | response_header | rfc5988 | offset_limit | page_size
 * How the next page is found. Default: none (one request per run).
@@ -103,18 +108,22 @@ pagination_type = none | response_body | response_header | rfc5988 | offset_limi
 * page_size: a page number and a page size are sent as parameters.
 * Each type uses only the settings below that name it; the others are ignored.
 * Events are indexed page by page. A run that fails part-way keeps the pages already
-* indexed and does not move the time range, so the next run collects them again.
+* indexed and does not move the time range, so the next run covers that range again.
+* For a request that asks by saved state, see state_merge_expression.
 
 response_attribute = <string>
 * response_body: the dotted path of the next-page value in the body (for example
-* meta.paging.next). response_header: the header name (for example X-Next-Page).
+* meta.paging.next, or @odata.nextLink, a key with a dot in its name; see data_field).
+* response_header: the header name (for example X-Next-Page).
 * Required for those two types.
 * A value that is a full https:// URL, or starts with / or ?, is followed as a URL, which
 * must be on the same host and port as collect_url. Any other value is sent as a parameter
-* named by next_parameter, or (when that is blank) after the last part of the path
-* (meta.paging.next sends next=<value>), replacing a parameter of that name in collect_url
-* and collect_params.
-* A missing, null or empty value is the last page.
+* named by next_parameter, or (when that is blank) after the response_header name or the
+* last part of the response_body path
+* (meta.paging.next sends next=<value>, and @odata.nextLink sends nextLink=<value>),
+* replacing a parameter of that name in collect_url and collect_params.
+* A missing, null or empty value is the last page. A test run adds a note when paging ended on the
+* first response because the value was missing from it, as the name may then be wrong.
 
 next_parameter = <string>
 * response_body and response_header only. Optional. The request parameter that carries a
@@ -122,6 +131,8 @@ next_parameter = <string>
 * reads it under another (returned as next, read as cursor: next_parameter = cursor).
 * Default: blank, which names the parameter after the last part of response_attribute
 * (meta.paging.next sends next=<value>; the header X-Next-Cursor sends X-Next-Cursor=<value>).
+* For response_body the last part is the text behind the last dot, also in a key with a
+* dot in its name (@odata.nextLink sends nextLink=<value>).
 * A value that is a URL is followed as a URL and next_parameter is not used.
 * A parameter of this name in collect_url and collect_params is replaced.
 * A name has at most 256 characters and no spaces or other whitespace, '=', '&' or
@@ -130,14 +141,17 @@ next_parameter = <string>
 page_limit = <integer>
 * The most pages one run collects, 0 to 1000. Default: 50. 0 means every page up to
 * the ceiling of 1000 pages per run. Used by every type except none. When it stops a
-* run while the API still had more pages, the log says so with a warning.
+* run and the API has not shown that the page was its last, the log says so with a
+* warning, and so does the collector's row on the Inputs page.
 * A run also stops asking for pages once it has run for 3 times interval (at least 600,
-* at most 3600 seconds); the log says so with a warning. No setting changes that limit.
+* at most 3600 seconds); the log and the Inputs page say so too. No setting changes
+* that limit.
 
 last_page_expression = <condition>
 * response_body only. A condition in the app's condition language, evaluated against the
 * response body (its top-level fields are the names): more == false, meta.next == null.
 * When true, the page is the last. Blank: the attribute alone decides. Up to 4096 characters.
+* Each dot goes one level down: a key with a dot in its name cannot be named here.
 
 next_relation = <string>
 * rfc5988 only. The Link relation to follow. Default: next.
@@ -250,15 +264,23 @@ state_tracking = <boolean>
 state_update_expression = <string>
 * Comma-separated key=path. For each record that was indexed, the key takes the
 * value at the dotted path in the record (for example cursor=data.next, or
-* items.0.id); _time is the event's time. A record without the path adds
+* items.0.id), read as data_field is; _time is the event's time. A record without the path adds
 * nothing. Values are text of up to 2048 characters or numbers, up to 24 keys.
-* Default: latestTime=_time (the end of the last run that collected anything).
+* Default: latestTime=_time (the end of the last collect that finished with at least one record).
 
 state_merge_expression = <string>
 * Comma-separated key=rule: how a value from this run replaces the saved one.
 * greatest and least keep the larger or smaller number (or text, by code point);
 * latest_written keeps the newest value. A key with no rule is latest_written.
 * Every key must be one of state_update_expression. Default: latestTime=greatest.
+* For a value read from the records, greatest needs an API that lists the smallest
+* (oldest) value first and least one that lists the largest first, over all pages.
+* A test run says when values it read went against that order.
+* A run that fails part-way saves a greatest or least key only if the values it
+* indexed showed that order (one record, or equal values, show none) and no value
+* it read went against it; else the key keeps its old value. A latest_written key
+* is saved. A key read from _time, whatever its rule, is not saved. With discover
+* this is judged for each item: one that finished saves all its keys.
 
 # ---------------------------------------------------------------- discover
 #

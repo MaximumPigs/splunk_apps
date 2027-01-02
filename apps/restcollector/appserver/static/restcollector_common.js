@@ -389,14 +389,17 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
         return pluralise(Math.floor(hours / 24), 'day') + ' ago';
     }
 
-    // The last run's outcome in words (the colour only repeats it): {text, ok}.
+    // The last run's outcome in words (the colour only repeats it): {text, ok}. A run that succeeded
+    // also has `warning`: why it may have left pages uncollected, nothing when it did not.
     function lastResult(run) {
         if (!run) { return { text: 'Not run yet', ok: null }; }
         if (run.ok) {
-            if (typeof run.records !== 'number') { return { text: 'Succeeded', ok: true }; }
-            var text = pluralise(run.records, 'record');
-            if (typeof run.pages === 'number') { text += ', ' + pluralise(run.pages, 'page'); }
-            return { text: text, ok: true };
+            var text = 'Succeeded';
+            if (typeof run.records === 'number') {
+                text = pluralise(run.records, 'record');
+                if (typeof run.pages === 'number') { text += ', ' + pluralise(run.pages, 'page'); }
+            }
+            return { text: text, ok: true, warning: run.message };
         }
         return { text: run.message ? 'Failed: ' + run.message : 'Failed', ok: false };
     }

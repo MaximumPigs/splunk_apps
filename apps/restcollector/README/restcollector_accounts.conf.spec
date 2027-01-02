@@ -91,6 +91,7 @@ token_attribute = <string>
 * Used by login and oauth. The dotted path of the token in a JSON sign-in or token response,
 * for example data.token. For login set this or token_from_header. For oauth the default is
 * access_token.
+* A key with a dot in its name can be typed as it is (see data_field in inputs.conf.spec).
 
 auth_header = <header name>
 * Used by login, oauth and token (with token_location = header). The request header that carries
@@ -144,6 +145,7 @@ client_secret_param = <string>
 
 refresh_token_field = <string>
 * Used by oauth. The dotted path of the refresh token in the token or refresh response.
+* A key with a dot in its name can be typed as it is (see data_field in inputs.conf.spec).
 * Default: refresh_token
 
 rotate_refresh_token = true | false

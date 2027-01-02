@@ -42,6 +42,9 @@ DEFAULT_UPDATE = schema.default("state_update_expression")
 DEFAULT_MERGE = schema.default("state_merge_expression")
 RULES = ("greatest", "least", "latest_written")
 DEFAULT_RULE = "latest_written"
+# The rules that keep an extreme, and which value an API has to list first for such a key to be
+# safe to save when a collect fails part-way (see Observer.held_back).
+LISTED_FIRST = {"greatest": "smallest", "least": "largest"}
 TIME_PATH = "_time"
 STANZA_PREFIX = "restcollector://"
 
@@ -262,31 +265,102 @@ class Observer(object):
         self.working = {}
         self.flushed = {}
         self.skipped = {}
+        # What the records showed about their order: the keys whose merged value moved on
+        # (``advanced``; ``proven`` is that as of the last flush) and, in ``unordered``, how
+        # values went against the rule: "number" or "text" (the kind of a value that did),
+        # "mixed" (number against text). ``held_back`` and ``out_of_order`` read them for the
+        # keys of LISTED_FIRST only.
+        self.advanced = set()
+        self.proven = set()
+        self.unordered = {}
 
     def observe(self, record, event_time):
         for key, path in self.updates:
             if path == TIME_PATH:
                 value = event_time
             else:
-                value = template.lookup(record, path.split(".")) if record is not None else None
+                value = template.lookup_path(record, path) if record is not None else None
             if value is None:
                 continue  # the record has no such value: nothing to remember
             if not valid_value(value):
                 self.skipped[key] = self.skipped.get(key, 0) + 1
                 continue
             if key in self.working:
-                value = merge_value(self.rules.get(key, DEFAULT_RULE), self.working[key], value)
+                value = self._merge_in_order(key, self.working[key], value)
             self.working[key] = value
+
+    def _merge_in_order(self, key, old, new):
+        """``merge_value`` for the next record's value, noting the order it came in."""
+        merged = merge_value(self.rules.get(key, DEFAULT_RULE), old, new)
+        if _number(old) != _number(new):
+            self.unordered.setdefault(key, set()).add("mixed")
+        elif merged != new:
+            self.unordered.setdefault(key, set()).add("number" if _number(new) else "text")
+        elif merged != old:
+            self.advanced.add(key)
+        return merged
 
     def flush(self):
         self.flushed = dict(self.working)
+        self.proven = set(self.advanced)
+
+    def _timed(self):
+        return {key for key, path in self.updates if path == TIME_PATH}
+
+    def held_back(self):
+        """The ``greatest`` and ``least`` keys a collect that failed part-way must not save.
+
+        Such a key holds the furthest value indexed, and the next run may ask only for records
+        beyond it. That skips nothing only if the records the failed pages never delivered lie
+        beyond it too, which asks for an API that lists the smallest first for ``greatest`` and
+        the largest first for ``least``. So the indexed records must have shown that order (one
+        record, or equal values, show none), and no record read may have gone against it. A key
+        read from ``_time`` is never saved then, so it is not counted here."""
+        timed = self._timed()
+        return sorted(key for key in self.flushed
+                      if key not in timed and self.rules.get(key) in LISTED_FIRST
+                      and (key in self.unordered or key not in self.proven))
+
+    def out_of_order(self):
+        """``{key: how}`` for the ``greatest`` and ``least`` keys whose values went against
+        the rule, whether or not their page was flushed. A key read from ``_time`` holds the
+        end of the window and not a value of the records, so it is never one of them."""
+        timed = self._timed()
+        return {key: how for key, how in self.unordered.items()
+                if key not in timed and self.rules.get(key) in LISTED_FIRST}
 
     def after_failure(self):
-        """What may be saved when the collect failed part-way: not a key read
-        from ``_time``. That is the end of the whole window, and saving it
-        would make the next run skip what the failed pages never delivered."""
-        timed = {key for key, path in self.updates if path == TIME_PATH}
-        return {key: value for key, value in self.flushed.items() if key not in timed}
+        """What may be saved when the collect failed part-way: the flushed values but for the
+        keys ``held_back`` names and those read from ``_time``. ``_time`` is the end of the whole
+        window, and saving it would make the next run skip what the failed pages never delivered."""
+        left_out = self._timed().union(self.held_back())
+        return {key: value for key, value in self.flushed.items() if key not in left_out}
+
+
+def order_note(key, rule, how, items=None):
+    """What a test run says of a ``greatest`` or ``least`` key whose values went against the
+    rule (``how``, of ``Observer.out_of_order``). ``items`` is the number of discovered items
+    that happened in, None without discover. It names the key and the rule, never a value."""
+    sentences = []
+    if "number" in how or "text" in how:
+        sentences.append(
+            "the records are not in the order %s needs: the %s value first, over all pages. In "
+            "another order, a run that fails part-way or stops at a page limit can make the next "
+            "run skip records or collect some again. Ask the API for that order, for example "
+            "with a sort parameter." % (rule, LISTED_FIRST[rule]))
+    if "text" in how:
+        # Ids sent as text go against the rule even from an API that lists them in order, and
+        # no sort parameter changes that, so this says what does.
+        sentences.append("Text is compared character by character, so the text 10 comes before "
+                         "the text 9. For numbers sent as text, name a field that holds a number "
+                         "in state_update_expression instead.")
+    if "mixed" in how:
+        sentences.append(
+            "%s values change between number and text, which %s cannot compare, so the saved "
+            "value can be the wrong one. In state_update_expression, name a field that is "
+            "always a number or always text." % ("Its" if sentences else "its", rule))
+    found = "" if items is None else " (%d discovered item%s)" % (items, "" if items == 1 else "s")
+    return "State key %s%s: %s" % (key, found, " ".join(sentences))
 
 
 # ------------------------------------------------------------------- records

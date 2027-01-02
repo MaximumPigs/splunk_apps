@@ -1666,9 +1666,9 @@ def parse_oauth_answer(auth, response):
         raise AuthError("the token response is not JSON")
     if not isinstance(data, dict):
         raise AuthError("the token response is not a JSON object")
-    access = _oauth_value(template.lookup(data, auth.token_attribute.split(".")),
+    access = _oauth_value(template.lookup_path(data, auth.token_attribute),
                           "token_attribute")
-    refresh = template.lookup(data, auth.refresh_token_field.split("."))
+    refresh = template.lookup_path(data, auth.refresh_token_field)
     if refresh is not None:
         refresh = _oauth_value(refresh, "refresh_token_field")
     return access, refresh
@@ -1799,7 +1799,7 @@ def extract_token(auth, response):
         data = json.loads(text)
     except (ValueError, RecursionError):
         raise AuthError("token_attribute: the sign-in response is not JSON")
-    value = template.lookup(data, auth.token_attribute.split("."))
+    value = template.lookup_path(data, auth.token_attribute)
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise AuthError("token_attribute: not found in the sign-in response, or not text")
     return _checked_token(template.to_text(value).strip())

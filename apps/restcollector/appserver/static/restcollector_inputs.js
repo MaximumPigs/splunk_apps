@@ -155,6 +155,11 @@ require([
 
     function resultCell(row) {
         var result = common.lastResult(row.last_run);
+        if (result.warning) {
+            // The counts as usual, then why the run stopped early, in a style of its own.
+            return el('td', 'rc-result rc-result-incomplete', result.text + '. ')
+                .append(el('span', 'rc-result-warning', result.warning));
+        }
         var cls = result.ok === null ? 'rc-result-none' : (result.ok ? 'rc-result-ok' : 'rc-result-failed');
         return el('td', 'rc-result ' + cls, result.text);
     }

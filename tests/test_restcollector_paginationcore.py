@@ -642,3 +642,257 @@ def test_the_time_limit_message_holds_no_url_or_cursor():
     step = p.advance(FIRST, {"u": "https://api.example.test/secret-path?token=s3cr3t"}, [], 1)
     for secret in ("secret-path", "s3cr3t", "example.test", "token"):
         assert secret not in step.reason
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+ODATA = "@odata.nextLink"
+
+
+def test_a_dotted_key_holds_the_next_link():
+    step = body_pager(response_attribute=ODATA).advance(
+        FIRST, {ODATA: "https://%s/v1/records?$skiptoken=1" % HOST_SECRET}, [], 1)
+    assert step == pg.PageRequest("https://%s/v1/records?$skiptoken=1" % HOST_SECRET, [])
+
+
+@pytest.mark.parametrize("data, absent", [({}, True), ({ODATA: None}, False), ({ODATA: ""}, False),
+                                          ([{ODATA: "/x"}], True), (None, True)])
+def test_without_the_dotted_key_the_page_is_the_last(data, absent):
+    assert body_pager(response_attribute=ODATA).advance(FIRST, data, [], 1) \
+        == pg.Stop("last page reached", False, absent=absent)
+
+
+@pytest.mark.parametrize("value", [True, ["x"], {"a": 1}, 1.5, "\ud800"])
+def test_a_bad_value_under_a_dotted_key_fails_the_run(value):
+    with pytest.raises(pg.PageRefused):
+        body_pager(response_attribute=ODATA).advance(FIRST, {ODATA: value}, [], 1)
+
+
+@pytest.mark.parametrize("target", ["https://elsewhere.example.test/next?k=sk-123",
+                                    "http://%s/next?k=sk-123" % HOST_SECRET])
+def test_a_next_link_under_a_dotted_key_is_checked_like_any_other(target):
+    with pytest.raises(pg.PageRefused) as info:
+        body_pager(response_attribute=ODATA).advance(FIRST, {ODATA: target}, [], 1)
+    assert "next-page URL was refused" in str(info.value) and "sk-123" not in str(info.value)
+
+
+def test_a_cursor_under_a_dotted_key_is_named_after_the_last_part_or_next_parameter():
+    found = {"page.next": "c2"}
+    assert body_pager(response_attribute="page.next").advance(FIRST, found, [], 1) \
+        == pg.PageRequest(None, [("next", "c2")])
+    assert body_pager(response_attribute="page.next", next_parameter="cursor").advance(FIRST, found, [], 1) \
+        == pg.PageRequest(None, [("cursor", "c2")])
+    assert body_pager(response_attribute=ODATA).advance(FIRST, {ODATA: "c2"}, [], 1) \
+        == pg.PageRequest(None, [("nextLink", "c2")])
+
+
+def test_a_dotted_key_holds_the_total_record_count():
+    p = pager(pagination_type="offset_limit", record_limit="5", total_record_field="meta.@odata.count")
+    assert p.advance(FIRST, {"meta": {"@odata.count": 5}}, [], 5) == pg.Stop("last page reached", False)
+
+
+def test_a_dotted_key_holds_the_total_page_count():
+    p = pager(pagination_type="page_size", record_limit="5", total_page_field="page.total")
+    assert p.advance(FIRST, {"page.total": 1}, [], 5) == pg.Stop("last page reached", False)
+
+
+# ------------------------------------------- what the Inputs page says of a stop
+
+MORE = {"n": "c1"}
+
+
+def stop_of(kind, data=None, headers=(), count=2, prefix="", seconds=None, **raw):
+    """The Stop the first page gives, with ``page_limit`` 1 unless the caller says otherwise."""
+    raw.setdefault("page_limit", "1")
+    clock = Clock()
+    limit = pg.TimeLimit(seconds, clock(), clock) if seconds else None
+    p = pg.Pager(parse(pagination_type=kind, **raw), FIRST, (), prefix=prefix, time_limit=limit)
+    if seconds:
+        clock.now += seconds
+    step = p.advance(FIRST, data or {}, list(headers), count)
+    assert isinstance(step, pg.Stop) and step.warning, step
+    return step
+
+
+@pytest.mark.parametrize("kind,raw,data,headers", TIMED)
+def test_a_stop_at_the_page_limit_names_the_setting(kind, raw, data, headers):
+    step = stop_of(kind, data, headers, **raw)
+    assert step.at == "page_limit"
+    assert stop_of(kind, data, headers, prefix="discover_", **raw).at == "discover_page_limit"
+    # A next-page value says there is more; a full page with no total may be the last one.
+    assert step.certain is (kind not in ("offset_limit", "page_size"))
+
+
+@pytest.mark.parametrize("kind,raw,data,headers", TIMED)
+def test_a_stop_at_the_paging_time_limit_names_it_in_seconds(kind, raw, data, headers):
+    step = stop_of(kind, data, headers, seconds=900, page_limit="0", **raw)
+    assert step.at == "the 900-second paging limit per run"
+    assert step.certain is (kind not in ("offset_limit", "page_size"))
+
+
+@pytest.mark.parametrize("kind,raw,data,certain", [
+    ("offset_limit", {"total_record_field": "total"}, {"total": 5}, True),
+    ("offset_limit", {"total_record_field": "total"}, {}, False),
+    ("offset_limit", {"total_record_field": "total"}, {"total": "many"}, False),
+    ("offset_limit", {}, {"total": 5}, False),
+    ("page_size", {"total_record_field": "total"}, {"total": 5}, True),
+    ("page_size", {"total_page_field": "pages"}, {"pages": 3}, True),
+    ("page_size", {"total_page_field": "pages"}, {}, False),
+    ("page_size", {"total_page_field": "pages"}, {"pages": "x"}, False),
+    ("page_size", {"total_record_field": "total", "total_page_field": "pages"}, {"total": 5}, True),
+    ("page_size", {"total_record_field": "total", "total_page_field": "pages"}, {"pages": 3}, True),
+])
+def test_a_total_that_shows_more_records_makes_a_counted_stop_certain(kind, raw, data, certain):
+    assert stop_of(kind, data, record_limit="2", **raw).certain is certain
+
+
+def test_the_ceiling_is_named_when_page_limit_is_zero():
+    p = body_pager(page_limit="0")
+    for number in range(pg.MAX_PAGES_PER_RUN):
+        step = p.advance(FIRST, {"meta": {"paging": {"next": "c%d" % number}}}, [], 1)
+    assert (step.at, step.certain) == ("the 1000-page ceiling per run", True)
+
+
+REPEATED = "a repeated next-page value"
+
+
+def test_a_repeated_cursor_or_url_is_a_stop_that_may_be_the_last_page():
+    for first, second in (("A", "A"), ("/v1/records?c=1", "/v1/records?c=1")):
+        p = pager(pagination_type="response_body", response_attribute="n")
+        assert isinstance(p.advance(FIRST, {"n": first}, [], 1), pg.PageRequest)
+        step = p.advance(FIRST, {"n": second}, [], 1)
+        assert (step.at, step.certain) == (REPEATED, False)
+
+
+def test_a_next_link_equal_to_the_current_relation_may_be_the_last_page():
+    p = pager(pagination_type="rfc5988", current_relation="self")
+    step = p.advance(FIRST, {}, link(("/v1/records?c=0", "self"), ("/v1/records?c=0", "next")), 1)
+    assert (step.at, step.certain) == (REPEATED, False)
+
+
+@pytest.mark.parametrize("kind,raw,data,headers", [
+    # A value already requested, named on the page that also reaches the limit: some APIs repeat
+    # it on their last page, so the limit must not claim there was more.
+    ("response_body", {"response_attribute": "n"}, {"n": "zero"}, []),
+    ("response_body", {"response_attribute": "n"}, {"n": "/v1/records?total=12"}, []),
+    ("response_header", {"response_attribute": "X-N"}, {}, [("X-N", "zero")]),
+    ("rfc5988", {}, {}, [("Link", '</v1/records?total=12>; rel="next"')]),
+    ("rfc5988", {"current_relation": "self"}, {},
+     [("Link", '</c?x=9>; rel="self", </c?x=9>; rel="next"')]),
+])
+def test_a_repeat_at_the_page_limit_does_not_claim_there_was_more(kind, raw, data, headers):
+    name = {"response_body": "n", "response_header": "X-N"}.get(kind)
+    p = pg.Pager(parse(pagination_type=kind, page_limit="1", **raw), FIRST,
+                 [(name, "zero")] if name else [])
+    step = p.advance(FIRST, data, headers, 1)
+    # The limit stays the cause, as in the log line.
+    assert (step.at, step.certain, step.warning) == ("page_limit", False, True)
+
+
+@pytest.mark.parametrize("value", ["http://api.example.test/v1/records?total=13",
+                                   "https://elsewhere.test/x", "https://api.example.test:port/x",
+                                   "https://[bad/x"])
+def test_a_url_that_would_be_refused_still_stops_at_the_page_limit(value):
+    # Nothing is requested at the limit, so a bad next URL does not fail the run there, as before.
+    step = stop_of("response_body", {"n": value}, response_attribute="n")
+    assert step.at == "page_limit" and step.certain
+
+
+def limit_stop(at="page_limit", certain=True):
+    return pg.Stop("r", True, at, certain)
+
+
+CEILING = "the 1000-page ceiling per run"
+TIME = "the 600-second paging limit per run"
+
+
+@pytest.mark.parametrize("args,expected", [
+    ({}, ""),
+    ({"stops": [], "total": 3}, ""),
+    ({"stops": [limit_stop()]}, "Incomplete: stopped at page_limit"),
+    ({"stops": [limit_stop(CEILING)]}, "Incomplete: stopped at the 1000-page ceiling per run"),
+    ({"stops": [limit_stop(TIME)]}, "Incomplete: stopped at the 600-second paging limit per run"),
+    ({"stops": [limit_stop(REPEATED, False)]},
+     "Possibly incomplete: stopped at a repeated next-page value"),
+    ({"stops": [limit_stop(certain=False)]}, "Possibly incomplete: stopped at page_limit"),
+    ({"discover": limit_stop("discover_page_limit")},
+     "Incomplete: discover stopped at discover_page_limit"),
+    ({"discover": limit_stop(REPEATED, False), "total": 2},
+     "Possibly incomplete: discover stopped at a repeated next-page value"),
+    ({"stops": [limit_stop()] * 3, "total": 12},
+     "Incomplete: 3 of 12 discovered items stopped at page_limit"),
+    ({"stops": [limit_stop()], "total": 1},
+     "Incomplete: 1 of 1 discovered item stopped at page_limit"),
+    ({"stops": [limit_stop(), limit_stop(TIME), limit_stop()], "total": 3},
+     "Incomplete: 3 of 3 discovered items stopped at page_limit or the 600-second paging limit per run"),
+    ({"stops": [limit_stop(TIME), limit_stop(), limit_stop(REPEATED, False)], "total": 4},
+     "Incomplete: 3 of 4 discovered items stopped at the 600-second paging limit per run, "
+     "page_limit or a repeated next-page value"),
+    ({"stops": [limit_stop(REPEATED, False), limit_stop(certain=False)], "total": 2},
+     "Possibly incomplete: 2 of 2 discovered items stopped at a repeated next-page value or "
+     "page_limit"),
+    ({"stops": [limit_stop(certain=False)], "total": 2, "discover": limit_stop("discover_page_limit")},
+     "Incomplete: discover stopped at discover_page_limit; 1 of 2 discovered items stopped at "
+     "page_limit"),
+])
+def test_what_the_inputs_page_says_of_a_run_that_stopped_early(args, expected):
+    assert pg.incomplete_text(**args) == expected
+
+
+# -- nothing at the next-page attribute on the first response (#521) -----------
+
+def last_page(absent):
+    return pg.Stop("last page reached", False, absent=absent)
+
+
+@pytest.mark.parametrize("data", [
+    {}, {"meta": {}}, {"meta": None}, {"meta": {"paging": {}}}, {"meta": {"paging": {"nxt": "c2"}}},
+    {"meta": ["paging"]}, [{"meta": {"paging": {"next": "c2"}}}], "meta.paging.next", 7, None,
+])
+def test_a_first_body_with_nothing_at_the_attribute_says_it_was_absent(data):
+    assert body_pager().advance(FIRST, data, [], 1) == last_page(True)
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_a_null_or_empty_value_in_the_body_is_not_absent(value):
+    data = {"meta": {"paging": {"next": value}}}
+    assert body_pager().advance(FIRST, data, [], 1) == last_page(False)
+
+
+def header_pager():
+    return pager(pagination_type="response_header", response_attribute="X-Next")
+
+
+@pytest.mark.parametrize("headers, absent", [
+    ([], True), ([("X-Nxt", "c2")], True), ([("X-Next", "")], False), ([("x-next", "  ")], False),
+])
+def test_a_first_answer_without_the_header_says_it_was_absent_and_an_empty_header_does_not(headers, absent):
+    assert header_pager().advance(FIRST, {}, headers, 1) == last_page(absent)
+
+
+def test_only_the_first_response_says_the_value_was_absent():
+    walk = body_pager()
+    walk.advance(FIRST, {"meta": {"paging": {"next": "c2"}}}, [], 1)
+    assert walk.advance(FIRST, {}, [], 1) == last_page(False)
+    walk = header_pager()
+    walk.advance(FIRST, {}, [("X-Next", "c2")], 1)
+    assert walk.advance(FIRST, {}, [], 1) == last_page(False)
+
+
+def test_a_page_ended_by_the_expression_says_nothing_of_the_attribute():
+    walk = body_pager(last_page_expression="more == false")
+    assert walk.advance(FIRST, {"more": False}, [], 1) == last_page(False)
+    assert body_pager(last_page_expression="more == false").advance(FIRST, {"more": True}, [], 1) == last_page(True)
+
+
+@pytest.mark.parametrize("make", [body_pager, header_pager])
+def test_an_empty_page_that_ends_paging_says_nothing_of_the_attribute(make):
+    assert make().advance(FIRST, {}, [], 0) == last_page(False)
+
+
+def test_an_empty_page_that_does_not_end_paging_says_the_value_was_absent():
+    assert body_pager(stop_on_empty_results="false").advance(FIRST, {}, [], 0) == last_page(True)
+
+
+def test_the_first_page_being_the_limit_too_still_says_the_value_was_absent():
+    assert body_pager(page_limit="1").advance(FIRST, {}, [], 1) == last_page(True)

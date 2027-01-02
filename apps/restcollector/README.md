@@ -39,7 +39,8 @@ or the `admin_all_objects` capability (see "What a role needs").
 7. Click **Save**. The page shows `Created "<name>".` and the new row. The collector is enabled
    and Splunk runs it as soon as it is saved, then at every interval.
 8. Read the result. The row's last run shows `3 records` when it worked (a collector that pages also shows the
-   page count, for example `120 records, 3 pages`), or `Failed:` and the reason when it did not; a collector that has not run yet shows `Not run yet`. Then search the
+   page count, for example `120 records, 3 pages`), or `Failed:` and the reason when it did not; a collector that has not run yet shows `Not run yet`. A run that
+   worked but stopped paging early adds why, for example `500 records, 50 pages. Incomplete: stopped at page_limit` (see "Troubleshooting"). Then search the
    events:
 
    ```
@@ -82,6 +83,8 @@ holds some other value, or the browser does not say which setting to follow.
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
 and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
+run that worked but stopped paging early has a warning after its counts, which starts with
+"Incomplete" or "Possibly incomplete" (see "Pagination"). A
 filter box narrows the list by name, host, index or account. A name that is too long for its column
 wraps after an underscore, hyphen, dot, colon, slash or at sign (or at a space), and breaks inside a
 word only where a part between those is itself wider than the column; when the page is too narrow
@@ -245,7 +248,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows (unless **Hide every value** is ticked) and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole request, its redirects and the answer included, is also cut off after 10 minutes. |
-| `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
+| `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. A key with a dot in its name can be typed as it is (see below the table). |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
 | `index` | blank | The index the events are written to. Blank: Splunk's default index. A name you cannot see only shows a warning on the collector form, because the index may exist on the indexers. |
@@ -255,7 +258,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `capture_response_headers` | `false` | `true` adds the response's headers to each JSON event under `response_headers`; every value is `********` except the always-shown headers and those in `safe_headers`. See "Results". |
 | `event_fields` | blank | A JSON array of `{"name": "...", "value": "..."}` objects, up to 50: a field added to each JSON event, its value a `${...}` template. A name is 1 to 128 letters, digits or `_`, starting with a letter. See "Results". |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
-| `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
+| `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`, or a key with a dot in its name such as `@odata.nextLink`; see below the table). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
 | `next_parameter` | blank | `response_body` and `response_header` only: the request parameter that carries a next-page value that is not a URL (`cursor`, for an API that returns `next` and reads `cursor`). Blank: named after the last part of `response_attribute`. See "Pagination". |
 | `page_limit` | `50` | The most pages one run collects, 0 to 1000; `0` means every page up to the ceiling of 1000. Every type except `none`. |
 | `last_page_expression` | blank | `response_body` only: a condition on the response body; when true the page is the last. |
@@ -293,6 +296,22 @@ of seconds from 1 to 300` points at the field to correct.
 | `discover_response_format` | `json` | `http_request`: `json`, `ndjson`, `xml` or `text`. |
 | `discover_pagination_type` and its companions `discover_response_attribute`, `discover_next_parameter`, `discover_page_limit`, `discover_last_page_expression`, `discover_next_relation`, `discover_current_relation`, `discover_offset_field`, `discover_starting_offset`, `discover_limit_field`, `discover_record_limit`, `discover_total_record_field`, `discover_page_field`, `discover_starting_page`, `discover_size_field`, `discover_total_page_field`, `discover_zero_based_index` and `discover_stop_on_empty_results` | `none` | `http_request`: pages of the discover response, with the same types, defaults and rules as the collect setting of the same name without the prefix (see "Pagination"). |
 | `remove_discover_fields` | blank | Comma-separated names (`*` matches any run of characters) of item fields that are not added to events. |
+
+**A key with a dot in its name.** These settings hold a path into a response or a record:
+`data_field`, `response_attribute` (with `response_body`), `total_record_field`,
+`total_page_field`, their `discover_` copies, `discover_data_field`,
+`discover_item_field`, the paths in `state_update_expression`, and an account's
+`token_attribute` and `refresh_token_field`. Each is read level by level first:
+`meta.paging.next` is `next` inside `paging` inside `meta`. Only when that finds
+nothing are keys that hold dots tried, at each level, the longest name first, so
+`@odata.nextLink` finds the key of that name and `meta.@odata.count` finds
+`@odata.count` inside `meta`. A value found level by level is used even when it is
+`null` and a key with the whole name is there too. The search for a key with a dot
+stops when one read has tried 1,024 keys (enough for every way of joining the parts
+of a path of up to 10 parts); the path then counts as not found. A name that starts
+or ends with a dot, or has two dots in a row, cannot be typed: the setting is
+refused when it is saved. Templates (`${...}`) and `last_page_expression` cannot
+name a key with a dot in it.
 
 Example `inputs.conf` stanza:
 
@@ -429,7 +448,9 @@ sent as `name=`.
 mean the same as `==` and `!=`) between a path and a literal or another path,
 joined with `and`, `or`, `not` and brackets. Literals are `true`, `false`,
 `null`, numbers and quoted strings. A path is dotted, a number picks a list
-element (`foo.0.bar`), a missing part is `null`. A bool is never a number;
+element (`foo.0.bar`), a missing part is `null`. Each dot of a path goes one level
+down, here and in a `${...}` placeholder: a key with a dot in its name cannot be
+named, unlike in the path settings (see "Settings"). A bool is never a number;
 a number or flag compared with a quoted string compares its JSON text
 (`false == 'false'`, `5 == '5'`); `null` equals only `null`; the ordering
 operators compare numbers with numbers and strings with strings, anything else
@@ -473,6 +494,12 @@ data_field = data
 pagination_type = response_body
 response_attribute = meta.paging.next
 last_page_expression = meta.paging.has_more == false
+
+[restcollector://users_by_odata_link]
+collect_url = https://api.example.com/v1/users
+data_field = value
+pagination_type = response_body
+response_attribute = @odata.nextLink
 
 [restcollector://orders_by_cursor_parameter]
 collect_url = https://api.example.com/v1/orders
@@ -522,7 +549,10 @@ This means an opaque cursor that itself starts with `/` or `?` cannot be used.
 Any other value is a cursor: it is sent as a URL-encoded parameter named by
 `next_parameter`, or, when that is blank, after the last part of
 `response_attribute` (`meta.paging.next` sends `next=<value>`; a header named
-`X-Next-Cursor` sends `X-Next-Cursor=<value>`). It replaces a parameter of that name
+`X-Next-Cursor` sends `X-Next-Cursor=<value>`). For `response_body` the last part
+is the text behind the last dot, also in a key with a dot in its name:
+`@odata.nextLink` sends `nextLink=<value>` for a value that is not a URL (set
+`next_parameter` for any other name). It replaces a parameter of that name
 in `collect_url` and `collect_params`, so a name that `collect_params` uses for
 something else (an API key, say) is overwritten on the next page. Many APIs return
 a cursor under one name and read it under another: with `response_attribute = next`
@@ -543,7 +573,9 @@ body stay those of the first request.
 
 * the attribute (or the header, or the `next` link) is missing, `null` or empty. A
   page that is not JSON, or an error object, has no attribute, so it ends the run
-  as the last page (its records, if any, are indexed);
+  as the last page (its records, if any, are indexed). A scheduled run logs nothing
+  about a next-page value that was not there, so a mistyped `response_attribute`
+  can look like a last page. **Test** can say so (see "Test run");
 * `last_page_expression` is true. It is a condition in the app's language (see
   "Templates and conditions"), evaluated against the parsed response body, whose
   top-level fields are the names: `more == false`, `meta.paging.next == null`. A
@@ -557,10 +589,23 @@ body stay those of the first request.
 
 **Limits.** `page_limit` (default 50) caps the pages of one run; `0` means all pages
 up to a hard ceiling of **1000 pages per run**, which no setting raises. When a
-run stops at either while the API still had more pages, `restcollector.log` gets
+run stops at either and the API has not shown that the page was its last, `restcollector.log` gets
 a `WARNING` (`stopped after 50 pages (page_limit); the API had more pages, which
 this run did not collect`); the run still succeeds, and the range moves on, so
-those pages are not collected later.
+those pages are not collected later (but see the exception below). The Inputs page says it too, after the
+run's counts: `Incomplete: stopped at page_limit`, or `Incomplete: stopped at the
+1000-page ceiling per run`. It says `Possibly incomplete` instead of `Incomplete`
+where nothing the API sent shows that there was more: for `offset_limit` and
+`page_size`, when that page was full and no total was read from it
+(`total_record_field`, `total_page_field`), and when it named a next-page value
+already sent (see "Loops"). The log line is the same for both words.
+
+The exception is a collector that asks for what comes after a saved value read from the records
+themselves, such as a unique id or a sequence number kept by `greatest`, of an API that lists the
+oldest first over all its pages (see "Saved state"). Its next run goes on after the last record
+indexed, so it reaches the pages left. A record left behind that has the same value as that last one
+is skipped. The default saved value, `latestTime`, does not reach those pages: it is the end of the
+run, not a value of the last record. Nor does any such value when the API lists the newest first.
 
 **Paging time limit.** A run also stops asking for pages once it has run for 3 times
 `interval`, but not under 600 seconds and not over 3600 seconds. The limit is fixed (no
@@ -569,8 +614,10 @@ before each next page is requested: a page already being received finishes. A sl
 therefore cannot keep one run, and the time range, going for hours. The run stops like
 `page_limit` does: a `WARNING` (`stopped after 6 pages, 600 s into the run (the 600-second
 paging limit per run); the API had more pages, which this run did not collect`), the run
-still succeeds and the range moves on. If `page_limit` is reached at the same time, its
-message is the one logged. This is separate from the retry limit in "Retries", which only
+still succeeds and the range moves on. The Inputs page says `Incomplete: stopped at the
+600-second paging limit per run`, with the run's own number of seconds, or `Possibly
+incomplete` as above. If `page_limit` is reached at the same time, it is the one logged
+and shown. This is separate from the retry limit in "Retries", which only
 decides whether a failed request is tried again. A test run has no paging limit of its own
 (it has its own limits, see "Test run").
 
@@ -578,7 +625,11 @@ decides whether a failed request is tried again. A test run has no paging limit 
 was already sent in the run (including `A, B, A`, and the first request's own value
 of the cursor parameter) stops the run with a `WARNING` and the run succeeds, so the
 same pages are not indexed again on every interval. For `rfc5988`, a next link equal to
-the current request, or to the link named by `current_relation`, is a repeat too.
+the current request, or to the link named by `current_relation`, is a repeat too. The
+Inputs page says `Possibly incomplete: stopped at a repeated next-page value`: some APIs
+send such a value on their last page, and then nothing is missing; if there were more
+pages, they are not collected later (with the exception under "Limits"). A repeat on the page that also reaches `page_limit`
+or the paging time limit is shown as that limit, still `Possibly incomplete`.
 
 **Next-page URLs are checked.** A followed URL must be `https://` and on the same host
 and port as the first request, so a response cannot send your configured headers (an
@@ -590,8 +641,10 @@ only one page is held in memory at a time. If a request fails part-way (an HTTP
 error, a timeout, a refused URL, a response that cannot be read), the pages already
 indexed stay, the log has one `ERROR` that says which page failed (`failed on page
 2: ...`), and the time range does **not** move: the next run starts the same window
-again, so those records are indexed again, on every interval for as long as the
-failure lasts. A window may be repeated but is never lost. The end-of-run line gives the page count: `collector orders: GET 12 records,
+again. A window may be repeated but is never lost. The records already indexed are
+indexed again, on every interval for as long as the failure lasts, unless the request
+asks by `${state.<key>}`, which can ask for less than the window: see "When it is
+written" under "Saved state" for what a failed run saves. The end-of-run line gives the page count: `collector orders: GET 12 records,
 3 pages in 1.2 s` (a run of one says `1 record, 1 page`).
 
 ## Results
@@ -682,13 +735,14 @@ The KV store has to be running where the input runs: a heavy forwarder with the 
 cannot use state tracking, and each run says so in `restcollector.log` and collects nothing.
 
 **What is kept.** `state_update_expression` is comma-separated `key=path`. For each record that was
-indexed, the key takes the value at the dotted path into the record, with the path rules of the
-template language: a number picks a list element (`items.0.id`), a missing part is empty. The
+indexed, the key takes the value at the dotted path into the record, read as the path settings are
+(see "Settings"): a number picks a list element (`items.0.id`), and a key with a dot in its name
+(`@odata.etag`) can be typed as it is. The
 record is what is indexed, so a discovered item's fields count (a discovered item without a plain
 `id` is known by its whole text, or by a hash of it when that is over 512 characters). The path `_time` is the event's
 time, which today is the end of the run for every event (see "Results"); a record field that is
-itself called `_time` cannot be reached. The default is `latestTime=_time`: the end of the last run
-that collected anything. A record without the path adds nothing. Values are text of at most 2048
+itself called `_time` cannot be reached. The default is `latestTime=_time`: the end of the last
+collect that finished with at least one record. A record without the path adds nothing. Values are text of at most 2048
 characters (no control character but tab, and no unpaired surrogate such as a JSON `\ud800` with
 no partner) or finite numbers; a boolean, object, list, longer text or text with an unpaired
 surrogate is skipped, and the run logs one warning per key with the count. A collector keeps at most
@@ -706,6 +760,20 @@ record; at the end the run's values merge into the record *as it is then*, not a
 change or delete made through the endpoint while the run was going is respected (one that lands
 between the run's last read and its write is overwritten).
 
+A key read from the records with `greatest` or `least` needs an API that lists its values in order
+over all the pages, not only inside one: the smallest (oldest) first for `greatest`, the largest
+first for `least`. A run that succeeds saves the key whatever the order was; a run that fails
+part-way does not always (see "When it is written").
+
+Press **Test** to check: it says when values it read were not in that order (see "Test run"). If
+the API has no way to list them so, do not ask it for records by that key. Ask by the run's time
+range, `${earliest}` and `${latest}`, instead: the range does not move on after a run that fails.
+(It does after a run that stops paging early, at a limit or a repeated next-page value, as that run
+succeeds: see "Pagination".) Ids sent as text (`"9"`, `"10"`) are compared as text, so name a
+field that holds a number. `latest_written` is for a cursor or token that the API itself hands
+out, not a way round the order: with ids listed newest first it saves the last one the run read,
+the oldest of them.
+
 **Using it.** `${state.<key>}` is the saved value in the URL, parameter names and values, header
 values and the body of the collect request, the same for every page of that collect, and empty on
 the first run (`${state.cursor|default("0")}` supplies a first value). `${state}` without a key and
@@ -718,13 +786,35 @@ string in a body.
 **When it is written.** After the events it describes were handed to Splunk, and only those: the
 state is updated page by page as each page is flushed, and written when the collect ends. A run
 that failed part-way (a page that answered an error, a stop) still writes what its earlier pages
-indexed, and says so (`state saved for what was indexed before the failure`), except for a key read
-from `_time`, which is the end of the whole window and is saved only by a run that finished; the
-time range does not move, so the next run covers the window again. A run that collected nothing writes nothing.
+indexed, and says so (`state saved for what was indexed before the failure`); the time range does not
+move, so the next run covers the window again. A run that collected nothing writes nothing.
 With discover each item has its own record, keyed by its `id` when it has a plain one (text, a
 number or a boolean) and otherwise by the whole item, so an item whose other fields change keeps
 its state; items never write each other's records, and one item failing does not stop the others'
 state being saved.
+
+**What a failed run does not save.** This is judged for each collect: with discover, an item that
+finished saves all its keys, even when another item failed. For a collect that failed part-way, a key
+read from `_time` is not saved, as it is the end of the whole window. A `greatest` key is saved only if the values indexed before the failure
+rose at least once and no value read fell, and a `least` key only if they fell at least once and none
+rose. A value that changed between number and text counts as out of order, and one record, or equal
+values only, show no order. The reason: an API that lists the newest first has its highest value on
+page 1, and after saving that, a request for what comes after it would skip everything the failed
+pages held. A key that is
+not saved keeps its old value (or stays unset), and the log has one line for it: `collector orders: state key newest was not saved after the
+failure: the records read before it do not show that the API lists the smallest value first, which
+greatest needs; the saved value is left as it was, so records may be collected again` (with discover,
+one line per key, with the number of items when there is more than one). A `latest_written` key, a cursor for example, is saved
+(unless it is read from `_time`). While the failure lasts, each run that asks from the old value
+indexes the pages before it again.
+
+The app can judge only the records it read, so records can still be lost when a run fails part-way
+and what was read only happened to be in order. An API that sends the newest page first but sorts
+each page oldest first looks in order until a second page is read: a failure on page 2 saves the
+highest value of page 1, and the older pages are skipped. Do not use `greatest` with such an API (nor
+`least` with the opposite). Two records that share a value, one on each side of the page break, look
+in order too: an API that is then asked for what comes after that value never sends the second one.
+Prefer a value that is unique, such as an id.
 
 **When the store fails.** If the state cannot be read the run fails before sending any request
 (`the saved state could not be read (the KV store answered HTTP 503); nothing was collected`, or,
@@ -819,6 +909,9 @@ to spare. The endpoint treats a collector as running only while that file is the
 time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the
 input can see it: from a search head that does not run the input (a forwarder runs it), the endpoint
 cannot tell that a run is going.
+
+The example below asks for `order=asc`, the oldest first, because `newest` is kept by `greatest`: a
+run that fails part-way can then save how far it got.
 
 ```
 state_tracking = true
@@ -953,7 +1046,15 @@ limit fails discover and says to take one value with `discover_item_field`.
 the run's `${earliest}` and `${latest}`, every event's time is `${latest}`, and the collect
 pagination applies to each item on its own (its own `page_limit`).
 The paging time limit (see "Pagination") is the run's, not each item's: once it has passed, each
-later item collects its first page only and logs the same `WARNING`.
+later item collects its first page only and, unless that page shows it is the last, logs a
+`WARNING`.
+
+When items stopped early, the Inputs page shows one warning for the whole run, with the number of
+those items and each cause once: `Incomplete: 3 of 12 discovered items stopped at page_limit`, or, with two
+causes, `... stopped at page_limit or the 600-second paging limit per run`. A discover request that
+stopped early comes first: `Incomplete: discover stopped at discover_page_limit`. The word is
+`Possibly incomplete` only when none of the stops shows that pages were left (see "Pagination"). A
+run with a failed item shows its failure instead.
 
 **When something fails.** A discover failure fails the run: one `ERROR`, no collect, the time
 range not moved (`discover failed on page 2: ...` when it was paging). One failed collect task
@@ -1068,6 +1169,41 @@ endpoint rules. It differs in what it limits and what it does not do:
   the test collected the first 3.", "Stopped after 2 pages of collect_url: the run would ask for
   page 3.", "20 of 57 records are shown."); no request is sent only to find out that another page
   exists.
+* **Nothing at the next-page attribute.** With `response_body` or `response_header`, a first
+  response that has nothing at `response_attribute` may be the only page, or the name may be wrong.
+  This does not fail the test. `notes` says: "Paging stopped after page 1 of collect_url: the first
+  response had nothing at response_attribute. This may be the only page; if the API has more, check
+  response_attribute." "Nothing" means that the key or the header is not there. With
+  `response_body`, a `null` higher up the path (`"meta": null` for `meta.paging.next`) counts as not
+  there, and so does a body with no names to look in (a list, a single value or, for the collect
+  request, anything that is not JSON). A discovered item is named (`... of collect_url for item 2 of
+  3 (id b): ...`; by number alone with **Hide every value**), and the discover request gets the same
+  note, naming `discover_url` and `discover_response_attribute`. It is not a cut, so it is not in
+  `cut_short`. There is no note when the value is there but `null` or empty, when page 1 ends paging
+  for another reason (`last_page_expression` is true, or the page holds no records and
+  `stop_on_empty_results` is on), or with the other pagination types. A scheduled run logs nothing
+  of this.
+* **Records against a key's order.** A `greatest` or `least` key read from the records needs an API
+  that lists the values in order over all pages (see "Saved state"). When values the test read went
+  against that order, `notes` says, for a key `newest` kept by `greatest`: "State key newest: the
+  records are not in the order greatest needs: the smallest value first, over all pages. In another
+  order, a run that fails part-way or stops at a page limit can make the next run skip records or
+  collect some again. Ask the API for that order, for example with a sort parameter." A `least` key
+  asks for the largest value first. When the values out of order were text, it adds "Text is
+  compared character by character, so the text 10 comes before the text 9. For numbers sent as
+  text, name a field that holds a number in state_update_expression instead." When the values change
+  between number and text, it says "State key newest: its values change between number and text,
+  which greatest cannot compare, so the saved value can be the wrong one. In
+  state_update_expression, name a field that is always a number or always text." (after the words
+  about order, when a test found both). There is one line for each key. With discover it gives the
+  number of items it happened in (`State key newest (2 discovered items): ...`), and each item's
+  records are judged on their own. The saved value is not compared with the records. There is no
+  note when no value read went against the order or changed its kind (one record, or equal values,
+  cannot), for a key read from `_time`, for a `latest_written` key, or with `state_tracking` off. It
+  does not fail a test, a test that failed keeps it, and it is not a cut, so it is not in
+  `cut_short`. A test reads at most 2 pages of each collect task, for at most 3 discovered items, so
+  no note does not prove that the API keeps the order. A scheduled run that succeeds logs nothing of
+  this; for one that fails part-way, see "Saved state".
 * **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
   a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
   that would end past the limit is not made, and a test that runs out says "The test stopped at its
@@ -1981,6 +2117,7 @@ the setting that moves a limit; a limit with none is fixed.
 | A `Retry-After` wait | 20 seconds | `honor_retry_after` (on or off) | "Retries" |
 | A test run | 3 items, 2 pages, 20 records, 25 seconds | none | "Test run" |
 | Saved state | 24 keys, 2,048 characters a value, 64 KB a record | none | "Saved state" |
+| Search for a key with a dot in its name | 1,024 keys tried in one read | none | "Settings" |
 | A placeholder in a template | 4,096 characters; 256 placeholders in a setting | none | "Templates and conditions" |
 | What one filter produces | 65,536 characters | none | "Templates and conditions" |
 | A URL | 8192 characters | none | "Settings" |
@@ -1991,7 +2128,8 @@ the setting that moves a limit; a limit with none is fixed.
 A run that one of these stops says so in the log. A response over the size limit, or a run that runs
 out of time, fails: the time range does not move, so the next run covers the same window again.
 Reaching `page_limit`, the 1000-page ceiling or the paging time limit is a `WARNING` and the run succeeds: the time range
-moves on, so the pages left are not collected later (see "Pagination").
+moves on, so the pages left are not collected later (see "Pagination"). The Inputs page shows a warning after the run's
+counts (see "Troubleshooting").
 
 ## Troubleshooting
 
@@ -2048,6 +2186,42 @@ input (a search head, or a heavy forwarder) can reach DNS. It is never retried.
 for HMAC); check the account's user name and secrets (see "Authentication", "Failures"). For HMAC
 check the key and its `hmac_key_encoding`, `hmac_string_to_sign`, and this host's clock.
 
+**"Incomplete" or "Possibly incomplete" after the last run's counts.** The run worked and indexed
+what it collected, but stopped paging at a limit or a repeated value. The time range has moved on,
+so any pages left behind are not collected later: a changed setting applies from the next run on. (The
+exception is a collector that asks for what comes after a saved value read from the records, such as
+an id, of an API that lists the oldest first. The default `latestTime` is not such a value: see
+"Pagination", Limits.)
+What to do depends on the cause the row names (discover has its own settings:
+`discover_page_limit`, `discover_record_limit`, `discover_params` and so on):
+
+* `page_limit`: raise it, up to 1000, or ask for larger pages, so there are fewer. For
+  `offset_limit` and `page_size` that is `record_limit`, no higher than the API really returns (a
+  shorter page counts as the last); for the other types it is the API's own parameter, if it has
+  one, in `collect_params` or the URL. For `offset_limit` and `page_size`, where the word is
+  `Possibly incomplete` and the API sends a total, name it in `total_record_field` (or, for
+  `page_size`, `total_page_field`): the run then knows whether it has the last page.
+* `the 1000-page ceiling per run`: no setting raises it; ask for larger pages as above, or split
+  the data over several collectors with a filter the API offers.
+* `the 600-second paging limit per run` (the number is the run's own): ask for larger pages, so
+  there are fewer requests. An `interval` over 200 seconds also gives a run more time (three times
+  the interval, at most 3600 seconds), but each run then covers a longer time range too.
+* `a repeated next-page value`: if the API sends it on its last page, nothing is missing (for
+  `response_body`, a `last_page_expression` that is true on that page ends the run there, with no
+  warning). Otherwise check that `response_attribute` and `next_parameter` (`next_relation` and
+  `current_relation` for `rfc5988`) name what the API really moves on with.
+
+**Only page 1 is collected, and nothing says why.** Press **Test**. The note "Paging stopped after
+page 1 of collect_url: the first response had nothing at response_attribute" (for discover,
+`discover_url` and `discover_response_attribute`) means that paging found no next-page value where
+the setting says. If the API has more pages, compare the setting with what the API sends. For
+`response_header`, open the request in the result: it lists the response's headers by name (up to
+50). For `response_body`, give the full path (`meta.paging.next`, not `next`). For the collect
+request, a test with `data_field` blank shows a body that is a JSON object as one record, cut at
+1,024 characters. A body that is a list has no attribute to name: such an API pages in another way,
+if at all (see `pagination_type`). With no note, see "When paging stops" under "Pagination" for the
+other things that end paging.
+
 **"Not run yet" for every collector.** The input runs on one node and the Inputs page reads the
 last-run record from the node that serves it; when they differ, the page cannot see it (see
 "Logging", Last run). Search `restcollector.log` instead.
@@ -2085,9 +2259,10 @@ A character that has no UTF-8 form (an unpaired surrogate) is written to the log
 the line that holds it is kept, in the input's lines and in the endpoints'.
 
 **Last run.** Each run leaves a small record (when it finished, whether it worked, its record and
-page counts, or the reason it failed) in the input's checkpoint directory
+page counts, and the reason it failed or stopped paging early) in the input's checkpoint directory
 (`var/lib/splunk/modinputs/restcollector`), beside the time-range checkpoint, for the Inputs page.
-The reason is the same text as the failure's log line, with every secret masked, and never holds
+The reason a run failed is worded as in its log line (for failed discovered items, their
+number), with every secret masked; the reason it stopped early names only the cause and, with discover, how many items. Neither holds
 a URL. A record that cannot be written is a warning in the log and never changes the run's result.
 The record is on the node where the input runs, and the Inputs page reads it from the node that serves
 the page, so where those differ (an input on a heavy forwarder, a page on a search head) the page shows

@@ -10,8 +10,9 @@ import restcollector as rc
 import restcollector_core as core
 import restcollector_settingscore as ss
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
-    API, HOST, LOGGED, NOW, OWN, PASSWORD, STANZA, TOKEN, FakeTime, FakeWriter, Reply, Transport,
-    discovered, env, error_lines, log_text, login_json, page_reply, paged, reply_json, run)
+    API, HOST, LOGGED, NOW, OWN, PASSWORD, STANZA, TOKEN, FakeTime, FakeWriter, Reply, Slow,
+    Transport, discovered, env, error_lines, log_text, login_json, page_reply, paged, reply_json,
+    run)
 
 
 def record_path(env):
@@ -219,3 +220,173 @@ def test_stream_events_reads_the_level_with_the_inputs_own_session(env, level_re
         inputs = {}
     rc.RestCollector().stream_events(Inputs, FakeWriter())
     assert seen == [("https://127.0.0.1:8089", "input-key")] and rc.log.level == logging.DEBUG
+
+
+# ------------------------------------------- a successful run that left pages uncollected
+
+def more_pages(number):
+    return page_reply([number], "/records?c=%d" % number)
+
+
+class Endless(Transport):
+    """An API that always names another page."""
+
+    def open(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        return more_pages(len(self.requests))
+
+
+def test_a_run_stopped_at_page_limit_says_so_in_the_record(env):
+    ok, _ = paged(env, Endless(), {"page_limit": "2"})
+    assert ok
+    assert last_run(env) == {"finished": NOW, "ok": True, "records": 2, "pages": 2,
+                             "message": "Incomplete: stopped at page_limit"}
+
+
+def test_a_run_stopped_at_the_ceiling_says_so_in_the_record(env):
+    ok, _ = paged(env, Endless(), {"page_limit": "0"})
+    assert ok and last_run(env)["message"] == "Incomplete: stopped at the 1000-page ceiling per run"
+
+
+@pytest.mark.parametrize("interval,seconds", [("60", 600), ("300", 900)])
+def test_a_run_stopped_at_the_paging_time_limit_names_the_seconds(env, interval, seconds):
+    fake = FakeTime()
+    ok, _ = paged(env, Slow(fake, 100), {"page_limit": "0", "interval": interval}, fake=fake)
+    assert ok and last_run(env)["message"] == (
+        "Incomplete: stopped at the %d-second paging limit per run" % seconds)
+
+
+def test_a_run_stopped_by_a_repeated_next_value_says_possibly_incomplete(env):
+    ok, _ = paged(env, Transport(page_reply([1], "/records?c=1"), page_reply([2], "/records?c=1")))
+    assert ok and last_run(env)["message"] == (
+        "Possibly incomplete: stopped at a repeated next-page value")
+
+
+@pytest.mark.parametrize("total,word", [(None, "Possibly incomplete"), (9, "Incomplete")])
+def test_an_offset_run_at_page_limit_claims_missing_data_only_with_a_total(env, total, word):
+    body = {"items": [1, 2]}
+    if total is not None:
+        body["total"] = total
+    ok, _ = paged(env, Transport(reply_json(body)), {
+        "pagination_type": "offset_limit", "record_limit": "2", "page_limit": "1",
+        "total_record_field": "total"})
+    assert ok and last_run(env)["message"] == word + ": stopped at page_limit"
+
+
+@pytest.mark.parametrize("next_url", ["/records?c=1", "c-one"])
+def test_a_value_repeated_on_the_page_that_reaches_the_limit_claims_no_missing_data(env, next_url):
+    ok, _ = paged(env, Transport(page_reply([1], next_url), page_reply([2], next_url)),
+                  {"page_limit": "2"})
+    assert ok and last_run(env)["message"] == "Possibly incomplete: stopped at page_limit"
+    assert "stopped after 2 pages (page_limit)" in log_text(env)
+
+
+@pytest.mark.parametrize("limit,pages", [("1", 1), ("3", 3)])
+def test_a_run_that_reached_the_last_page_records_no_message(env, limit, pages):
+    # Also when that page is exactly the page_limit-th.
+    replies = [more_pages(n) for n in range(1, pages)] + [page_reply([pages], None)]
+    ok, _ = paged(env, Transport(*replies), {"page_limit": limit})
+    assert ok and last_run(env)["pages"] == pages and last_run(env)["message"] == ""
+
+
+def items_params(**extra):
+    params = {"data_field": "items", "pagination_type": "response_body",
+              "response_attribute": "next_url", "page_limit": "1"}
+    params.update(extra)
+    return params
+
+
+def test_a_discover_run_records_one_message_with_the_number_of_items_that_stopped(env):
+    transport = Transport(reply_json(["a", "b", "c"]), more_pages(1), page_reply([2], None),
+                          more_pages(3))
+    ok, _ = discovered(env, transport, items_params())
+    assert ok and last_run(env)["message"] == (
+        "Incomplete: 2 of 3 discovered items stopped at page_limit")
+
+
+def test_items_that_stopped_for_different_reasons_name_each_cause_once(env):
+    transport = Transport(reply_json(["a", "b", "c"]), more_pages(1), more_pages(2), more_pages(3),
+                          page_reply([4], "/records/b?c=1"), page_reply([5], "/records/b?c=1"),
+                          more_pages(6), more_pages(7), more_pages(8))
+    ok, _ = discovered(env, transport, items_params(page_limit="3"))
+    assert ok and last_run(env)["message"] == (
+        "Incomplete: 3 of 3 discovered items stopped at page_limit or a repeated next-page value")
+
+
+def test_a_discover_run_where_every_item_reached_its_last_page_records_no_message(env):
+    transport = Transport(reply_json(["a", "b"]), page_reply([1], None), page_reply([2], None))
+    ok, _ = discovered(env, transport, items_params())
+    assert ok and last_run(env)["message"] == ""
+
+
+def discover_params(**extra):
+    params = {"discover_data_field": "items", "discover_pagination_type": "response_body",
+              "discover_response_attribute": "next_url", "discover_page_limit": "1"}
+    params.update(extra)
+    return params
+
+
+def test_a_discover_request_that_stopped_at_its_page_limit_is_named(env):
+    transport = Transport(reply_json({"items": ["a"], "next_url": "/items?c=1"}),
+                          reply_json([{"n": 1}]))
+    ok, _ = discovered(env, transport, discover_params())
+    assert ok and last_run(env)["message"] == (
+        "Incomplete: discover stopped at discover_page_limit")
+
+
+def test_discover_and_an_item_that_both_stopped_share_one_message(env):
+    transport = Transport(reply_json({"items": ["a"], "next_url": "/items?c=1"}), more_pages(1))
+    ok, _ = discovered(env, transport, items_params(**discover_params()) | {"data_field": "items"})
+    assert ok and last_run(env)["message"] == (
+        "Incomplete: discover stopped at discover_page_limit; 1 of 1 discovered item stopped at "
+        "page_limit")
+
+
+def test_a_discover_stop_is_recorded_when_no_item_was_usable(env):
+    transport = Transport(reply_json({"items": [{"other": 1}], "next_url": "/items?c=1"}))
+    ok, _ = discovered(env, transport, discover_params(discover_item_field="id"))
+    assert ok and len(transport.requests) == 1
+    assert last_run(env) == {"finished": NOW, "ok": True, "records": 0, "pages": None,
+                             "message": "Incomplete: discover stopped at discover_page_limit"}
+
+
+def test_a_failed_run_says_only_why_it_failed_also_when_an_item_stopped_early(env):
+    transport = Transport(reply_json(["a", "b"]), more_pages(1), Reply(b"x", status=500))
+    ok, _ = discovered(env, transport, items_params())
+    assert not ok and last_run(env)["message"] == (
+        "1 of 2 discovered items failed; the first failures are in restcollector.log")
+
+
+def test_no_message_of_a_stopped_run_holds_a_url_a_cursor_or_an_item(env):
+    transport = Transport(
+        reply_json({"items": ["item-s3cr3t"], "next_url": "/items?token=disc-cursor"}),
+        page_reply([1], "/records?token=col-cursor"))
+    ok, _ = discovered(env, transport, items_params(**discover_params()) | {"data_field": "items"})
+    assert ok
+    message = last_run(env)["message"]
+    assert message.startswith("Incomplete: ")
+    for value in (HOST, "item-s3cr3t", "disc-cursor", "col-cursor", "token", "https", "/"):
+        assert value not in message
+
+
+def test_a_scheduled_run_says_nothing_of_a_next_page_value_that_was_not_there(env, level_reset):
+    # Every response lacks the configured value: a test run notes it (#521), a scheduled run writes what
+    # it wrote before, not one line more even at Debug.
+    rc.apply_log_level(lambda: "DEBUG")
+    transport = Transport(reply_json({"items": ["a", "b"]}), reply_json({"items": [{"n": 1}]}),
+                          reply_json({"items": [{"n": 2}]}))
+    ok, _ = discovered(env, transport, {
+        "data_field": "items", "pagination_type": "response_body", "response_attribute": "meta.paging.nxt",
+        "discover_data_field": "items", "discover_pagination_type": "response_header",
+        "discover_response_attribute": "X-Nxt"})
+    assert ok
+    # Without the date and time at the start of each line.
+    assert [line.split(" ", 2)[2] for line in log_text(env).splitlines()] == [
+        "DEBUG collector my_collector: the discover_url request answered HTTP 200, 21 bytes in 0.0 s",
+        "DEBUG collector my_collector: the collect_url request answered HTTP 200, 21 bytes in 0.0 s",
+        "DEBUG collector my_collector: page 1: 1 record",
+        "DEBUG collector my_collector: the collect_url request answered HTTP 200, 21 bytes in 0.0 s",
+        "DEBUG collector my_collector: page 1: 1 record",
+        "INFO collector my_collector: GET 2 records from 2 discovered items, 2 pages in 0.0 s",
+    ]
+    assert last_run(env) == {"finished": NOW, "ok": True, "records": 2, "pages": 2, "message": ""}

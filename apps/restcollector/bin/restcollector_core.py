@@ -847,16 +847,12 @@ def clean_text(text):
 
 
 def _walk(value, path, setting="data_field"):
-    """The value at a dotted ``path``; a number picks a list element."""
-    for segment in path.split("."):
-        if isinstance(value, dict) and segment in value:
-            value = value[segment]
-        elif isinstance(value, list) and segment.isascii() and segment.isdigit() and int(segment) < len(value):
-            value = value[int(segment)]
-        else:
-            raise ResponseError("%s was not found in the response; check the "
-                                "setting against the response's structure" % setting)
-    return value
+    """The value at a dotted ``path``, read as ``template.read_path`` does."""
+    found = template.read_path(value, path)
+    if found is template.MISSING:
+        raise ResponseError("%s was not found in the response; check the "
+                            "setting against the response's structure" % setting)
+    return found
 
 
 Parsed = namedtuple("Parsed", ["data", "is_json", "text"])

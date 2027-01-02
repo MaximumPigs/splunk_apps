@@ -21,6 +21,7 @@ import pytest
 import restcollector as rc
 import restcollector_auth_core as auth_core
 import restcollector_core as core
+import restcollector_discovercore as discovercore
 import restcollector_sa_testkeys as sa_keys
 import restcollector_statecore as sc
 import restcollector_testrun as tr
@@ -1100,3 +1101,389 @@ def test_the_notes_and_the_cut_short_list_name_a_discovered_item_by_number_alone
     assert [e["response"]["status"] for e in result["exchanges"]] == [200, 200, 200]
     assert result["range"] == off["range"] and result["range"]["latest"] == NOW
     assert all(isinstance(e["response"]["elapsed_ms"], int) for e in result["exchanges"])
+
+
+# ----------------------------------------- a dotted key: a name that holds a dot
+
+
+def test_a_test_run_follows_a_dotted_key_to_the_next_page(env):
+    link = "https://%s/v1/items?$skiptoken=1" % HOST
+    transport = Transport(Reply(json.dumps({"value": [1], "@odata.nextLink": link}).encode()),
+                          Reply(b'{"value": [2]}'))
+    result = go(transport, {"data_field": "value", "pagination_type": "response_body",
+                            "response_attribute": "@odata.nextLink"})
+    assert result["ok"] is True and result["records_total"] == 2
+    assert [e["page"] for e in result["exchanges"]] == [1, 2]
+    assert len(transport.requests) == 2
+
+
+def test_a_token_under_a_dotted_key_is_masked_when_the_api_echoes_it(env):
+    token = "tok-Zq81xYv"
+    transport = Transport(Reply(json.dumps({"auth.token": token}).encode()),
+                          Reply(json.dumps([{"seen": token, "note": "you sent " + token}]).encode()))
+    account = dict(LOGGED, token_attribute="auth.token")
+    result = go(transport, secrets={"password": "p4ss-w0rd/9z"}, account=account)
+    assert result["ok"] is True, result["message"]
+    assert result["records_total"] == 1 and MASK in result["records"][0]["text"]
+    assert token not in json.dumps(result)
+
+
+def test_oauth_tokens_under_a_dotted_key_are_masked_when_the_api_echoes_them(env):
+    access, rotated, written = "access-0001-zz", "rotated-refresh-BBBB2222", []
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "token_attribute": "auth.access", "refresh_token_field": "auth.renewal",
+               "rotate_refresh_token": "true"}
+    transport = Transport(
+        Reply(json.dumps({"auth.access": access, "auth.renewal": rotated}).encode()),
+        Reply(json.dumps([{"seen": access, "note": "you sent %s and %s" % (access, rotated)}]).encode()))
+    result = go(transport, secrets={"client_secret": "client-secret-Q7x9", "refresh_token": "stored-refresh-AAAA1111"},
+                account=account, write_secret=lambda name, value: written.append((name, value)))
+    assert result["ok"] is True, result["message"]
+    assert dict(transport.requests[1][0].header_items())["Authorization"] == "Bearer " + access
+    assert written == [("refresh_token", rotated)]
+    assert result["records_total"] == 1 and MASK in result["records"][0]["text"]
+    dump = json.dumps(result)
+    assert access not in dump and rotated not in dump
+
+
+# ---------------------------------------------- nothing at the next-page attribute (#521)
+
+def nothing_there(request="collect_url", setting="response_attribute", item=None):
+    where = "" if item is None else " for %s" % item
+    return ("Paging stopped after page 1 of %s%s: the first response had nothing at %s. This may be the only page; "
+            "if the API has more, check %s." % (request, where, setting, setting))
+
+
+BY_BODY = {"data_field": "items", "pagination_type": "response_body", "response_attribute": "meta.paging.nxt"}
+BY_HEADER = {"data_field": "items", "pagination_type": "response_header", "response_attribute": "X-Nxt"}
+# The whole body as one record: for an answer that is no object and has no ``items``.
+WHOLE = dict(BY_BODY, data_field="")
+NEXT = "https://%s/records?cursor=2" % HOST
+
+
+def answered(headers=None, **body):
+    body.setdefault("items", [{"id": 1}])
+    return Reply(json.dumps(body).encode(), headers=headers)
+
+
+def under(value):
+    return {"paging": {"nxt": value}}
+
+
+def assert_noted(result, *notes):
+    """The test succeeded, the notes are exactly ``notes`` and none of them says the run was cut short."""
+    assert result["ok"] is True, (result["message"], result["messages"])
+    assert result["notes"] == list(notes)
+    assert result["cut_short"] == [] and result["messages"] == []
+
+
+@pytest.mark.parametrize("params, reply", [
+    # The typo the item was filed for: the API says meta.paging.next, the setting meta.paging.nxt.
+    (BY_BODY, lambda: answered(meta={"paging": {"next": NEXT}})),
+    (BY_BODY, lambda: answered(meta=None)),
+    (WHOLE, lambda: Reply(b'[{"id": 1}]')),
+    (WHOLE, lambda: Reply(b'"only text in quotes"')),
+    (WHOLE, lambda: Reply(b"only plain text", content_type="text/plain")),
+    (BY_HEADER, lambda: answered(headers={"X-Next": NEXT})),
+], ids=["typo", "parent-null", "list", "json-text", "plain-text", "header"])
+def test_a_first_response_with_nothing_at_the_attribute_is_noted(env, params, reply):
+    result = go(Transport(reply()), params)
+    assert_noted(result, nothing_there())
+    assert result["message"] == "Test finished: 1 request, 1 record."
+
+
+EMPTY_OFF = dict(BY_BODY, stop_on_empty_results="false")
+BY_MORE = dict(BY_BODY, last_page_expression="more == false")
+
+
+# Each case twice: paging ends on page 1 without a note, and its twin, where only the thing under
+# test differs, has one. A "no note" assertion alone would pass with the feature taken out.
+@pytest.mark.parametrize("quiet, twin", [
+    ((BY_BODY, lambda: [answered(meta=under(None))]), (BY_BODY, lambda: [answered()])),
+    ((BY_BODY, lambda: [answered(meta=under(""))]), (BY_BODY, lambda: [answered()])),
+    ((BY_BODY, lambda: [answered(meta=under("  "))]), (BY_BODY, lambda: [answered()])),
+    ((BY_HEADER, lambda: [answered(headers={"X-Nxt": ""})]), (BY_HEADER, lambda: [answered()])),
+    ((BY_MORE, lambda: [answered(more=False)]), (BY_MORE, lambda: [answered(more=True)])),
+    ((BY_BODY, lambda: [answered(items=[])]), (EMPTY_OFF, lambda: [answered(items=[])])),
+    ((BY_BODY, lambda: [answered(meta=under(NEXT)), answered()]), (BY_BODY, lambda: [answered()])),
+    ((BY_HEADER, lambda: [answered(headers={"X-Nxt": NEXT}), answered()]), (BY_HEADER, lambda: [answered()])),
+    (({"data_field": "items", "pagination_type": "rfc5988"}, lambda: [answered()]),
+     (dict(BY_HEADER, response_attribute="Link"), lambda: [answered()])),
+], ids=["null", "empty", "spaces", "header-empty", "expression", "empty-page", "page-2-body",
+        "page-2-header", "link-header"])
+def test_paging_that_ends_for_another_reason_or_on_a_present_value_has_no_note(env, quiet, twin):
+    params, replies = quiet
+    assert_noted(go(Transport(*replies()), params))
+    params, replies = twin
+    assert_noted(go(Transport(*replies()), params), nothing_there())
+
+
+BY_DISCOVER = dict(DISCOVER, discover_data_field="items", discover_pagination_type="response_body",
+                   discover_response_attribute="nxt")
+
+
+@pytest.mark.parametrize("params, reply", [
+    (BY_DISCOVER, lambda: answered(next=NEXT)),
+    (dict(BY_DISCOVER, discover_pagination_type="response_header", discover_response_attribute="X-Nxt"),
+     lambda: answered(headers={"X-Next": NEXT})),
+], ids=["body", "header"])
+def test_a_discover_request_with_nothing_at_its_attribute_is_noted_by_its_own_settings(env, params, reply):
+    result = go(Transport(reply(), records(1)), params)
+    assert_noted(result, nothing_there("discover_url", "discover_response_attribute"))
+    assert [e["stage"] for e in result["exchanges"]] == ["discover", "collect"]
+
+
+@pytest.mark.parametrize("params, reply", [
+    (BY_DISCOVER, lambda: answered(nxt=None)),
+    (dict(BY_DISCOVER, discover_pagination_type="response_header", discover_response_attribute="X-Nxt"),
+     lambda: answered(headers={"X-Nxt": ""})),
+], ids=["body-null", "header-empty"])
+def test_a_discover_request_whose_attribute_is_there_but_empty_has_no_note(env, params, reply):
+    assert_noted(go(Transport(reply(), records(1)), params))
+
+
+def test_each_discovered_item_without_the_value_has_its_own_note(env):
+    params = dict(DISCOVER, **BY_BODY)
+    result = go(Transport(items_reply(3), answered(), answered(meta=under(None)), answered()), params)
+    assert_noted(result, nothing_there(item="item 1 of 3 (id 0)"), nothing_there(item="item 3 of 3 (id 2)"))
+
+
+def test_a_test_that_hides_values_names_an_item_by_its_number_alone(env):
+    params = dict(DISCOVER, **BY_BODY)
+    found = Reply(b'[{"id": "zz-first"}, {"id": "zz-second"}]')
+    result = go(Transport(found, answered(), answered(meta=under(None))), params, hide_values=True)
+    assert_noted(result, nothing_there(item="item 1 of 2"))
+    assert "zz-first" not in json.dumps(result["notes"])
+
+
+def test_the_note_repeats_neither_the_path_nor_anything_the_api_sent(env):
+    params = dict(DISCOVER, **BY_BODY)
+    params["response_attribute"] = "zzparent.zzleaf"
+    transport = Transport(Reply(b'[{"id": "zzident", "name": "zzname"}]'),
+                          answered(items=["zzrecord"], zzparent={"zzother": "zzvalue"},
+                                   headers={"X-Zz": "zzheader"}))
+    result = go(transport, params)
+    assert_noted(result, nothing_there(item="item 1 of 1 (id zzident)"))
+    assert "zz" not in result["notes"][0].replace("zzident", "")
+
+
+def test_the_note_stays_when_a_later_item_fails_the_test(env):
+    params = dict(DISCOVER, retry_type="disabled", **BY_BODY)
+    result = go(Transport(items_reply(2), answered(), Reply(b"x", status=500)), params)
+    assert result["ok"] is False and result["message"] == "1 of 2 discovered items failed"
+    assert result["notes"] == [nothing_there(item="item 1 of 2 (id 0)")]
+    assert result["cut_short"] == []
+
+
+def test_the_discover_note_stays_when_the_items_are_too_many_to_collect(env):
+    found = [{"id": n} for n in range(discovercore.MAX_ITEMS + 1)]
+    result = go(Transport(answered(items=found)), BY_DISCOVER)
+    assert result["ok"] is False and "items, more than" in result["message"]
+    assert result["notes"] == [nothing_there("discover_url", "discover_response_attribute")]
+
+
+# ---------------------------------------------- records against a key's order (#522)
+
+def against(rule, key="top", items=None):
+    """The note for ``key``, kept by ``rule``, whose records did not come in the order the rule needs."""
+    found = "" if items is None else " (%d discovered item%s)" % (items, "" if items == 1 else "s")
+    return ("State key %s%s: the records are not in the order %s needs: the %s value first, over all pages. "
+            "In another order, a run that fails part-way or stops at a page limit can make the next run skip "
+            "records or collect some again. Ask the API for that order, for example with a sort parameter."
+            % (key, found, rule, {"greatest": "smallest", "least": "largest"}[rule]))
+
+
+AS_TEXT = (" Text is compared character by character, so the text 10 comes before the text 9. For numbers sent as text, "
+           "name a field that holds a number in state_update_expression instead.")
+
+
+def mixed(rule, key="top", items=None, after_order=False):
+    """The sentences for values that changed between number and text, alone or after those of the order."""
+    found = "" if items is None else " (%d discovered item%s)" % (items, "" if items == 1 else "s")
+    text = ("ts values change between number and text, which %s cannot compare, so the saved value can be the "
+            "wrong one. In state_update_expression, name a field that is always a number or always text." % rule)
+    return " I" + text if after_order else "State key %s%s: i%s" % (key, found, text)
+
+
+def ordered(rule="greatest", **extra):
+    return dict({"data_field": "items", "state_tracking": "true", "state_update_expression": "top=n",
+                 "state_merge_expression": "top=" + rule}, **extra)
+
+
+def numbered(*values):
+    return answered(items=[{"n": value} for value in values])
+
+
+def listed(params, *values, **kwargs):
+    return go(Transport(numbered(*values)), params, **kwargs)
+
+
+@pytest.mark.parametrize("rule, values", [("greatest", (3, 2, 1)), ("least", (1, 2, 3))])
+def test_records_against_the_order_their_key_needs_are_noted(env, rule, values):
+    result = listed(ordered(rule), *values)
+    assert_noted(result, against(rule))
+    assert result["message"] == "Test finished: 1 request, 3 records."
+
+
+# Each "no note" case with its twin, which differs only in the thing under test and has the note.
+@pytest.mark.parametrize("rule, quiet, twin", [
+    ("greatest", (1, 2, 3), (3, 2, 1)),
+    ("least", (3, 2, 1), (1, 2, 3)),
+    ("greatest", (5,), (5, 4)),
+    ("least", (5,), (5, 6)),
+    ("greatest", (5, 5, 5), (5, 5, 4)),
+    ("least", (5, 5, 5), (5, 5, 6)),
+    ("greatest", (1, 1.0, 2), (1, 2, 1.0)),
+    ("greatest", (2, None, True, [1], 3), (2, None, True, [1], 1)),
+], ids=["greatest-in-order", "least-in-order", "one-record-greatest", "one-record-least", "equal-greatest",
+        "equal-least", "int-and-float", "unusable-values"])
+def test_records_that_never_go_against_the_rule_have_no_note(env, rule, quiet, twin):
+    assert_noted(listed(ordered(rule), *quiet))
+    assert_noted(listed(ordered(rule), *twin), against(rule))
+
+
+def test_a_value_against_the_rule_on_page_2_alone_is_noted(env):
+    params = ordered(pagination_type="response_body", response_attribute="next_url")
+
+    def pages(second):
+        return Transport(page_reply([{"n": 5}, {"n": 6}], "/records?cursor=2"), page_reply([{"n": second}], None))
+
+    assert_noted(go(pages(7), params))
+    assert_noted(go(pages(4), params), against("greatest"))
+
+
+@pytest.mark.parametrize("values", [(5, "1"), ("1", 5)])
+def test_values_that_change_between_number_and_text_are_noted_as_that(env, values):
+    assert_noted(listed(ordered(), *values), mixed("greatest"))
+    assert_noted(listed(ordered("least"), *values), mixed("least"))
+
+
+def test_numbers_in_order_before_a_text_are_noted_as_mixed_alone(env):
+    assert_noted(listed(ordered(), 1, 2, "3"), mixed("greatest"))
+    # For least the numbers before it had already gone against the rule.
+    assert_noted(listed(ordered("least"), 1, 2, "3"), against("least") + mixed("least", after_order=True))
+
+
+def test_values_against_the_rule_and_of_both_kinds_are_noted_once_as_both(env):
+    assert_noted(listed(ordered(), 3, 2, "1"), against("greatest") + mixed("greatest", after_order=True))
+
+
+@pytest.mark.parametrize("rule, values", [("greatest", ("b", "a")), ("greatest", ("9", "10")), ("least", ("a", "b"))])
+def test_text_against_the_rule_is_noted_as_compared_character_by_character(env, rule, values):
+    assert_noted(listed(ordered(rule), *values), against(rule) + AS_TEXT)
+
+
+@pytest.mark.parametrize("cause, told, done", [
+    # The note asks for the other order: the same records, sorted that way.
+    ([{"n": 3}, {"n": 2}], {}, [{"n": 2}, {"n": 3}]),
+    # Ids sent as text, listed in order, which no sorting helps: a field that holds a number.
+    ([{"n": "9", "id": 9}, {"n": "10", "id": 10}], {"state_update_expression": "top=id"},
+     [{"n": "9", "id": 9}, {"n": "10", "id": 10}]),
+    # Values of both kinds: a field that is always a number.
+    ([{"n": 5, "id": 1}, {"n": "x", "id": 2}], {"state_update_expression": "top=id"},
+     [{"n": 5, "id": 1}, {"n": "x", "id": 2}]),
+], ids=["sorted", "text-ids", "one-kind"])
+def test_doing_what_the_note_says_makes_it_go(env, cause, told, done):
+    assert len(go(Transport(answered(items=cause)), ordered())["notes"]) == 1
+    assert_noted(go(Transport(answered(items=done)), ordered(**told)))
+
+
+@pytest.mark.parametrize("rule", ["greatest", "least"])
+def test_a_key_read_from_the_event_time_is_never_noted(env, rule):
+    params = ordered(rule, state_update_expression="seen=_time,top=n",
+                     state_merge_expression="seen=%s,top=%s" % (rule, rule))
+    values = (3, 2, 1) if rule == "greatest" else (1, 2, 3)
+    # Beside it, the same rule on a key read from the records is noted.
+    assert_noted(listed(params, *values), against(rule))
+
+
+def test_a_latest_written_key_is_never_noted(env):
+    assert_noted(listed(ordered("latest_written"), 3, 1, 2, "0"))
+    assert_noted(listed(ordered(), 3, 1, 2), against("greatest"))
+
+
+def test_with_state_tracking_off_there_is_no_note(env):
+    off = ordered(state_tracking="false")
+    del off["state_update_expression"], off["state_merge_expression"]
+    assert_noted(listed(off, 3, 2, 1))
+    assert_noted(listed(dict(off, state_tracking="true", state_update_expression="top=n",
+                             state_merge_expression="top=greatest"), 3, 2, 1), against("greatest"))
+
+
+def test_the_saved_value_is_not_compared_and_the_store_is_only_read(env):
+    def saved():
+        return Store({sc.record_key(STANZA): sc.encode_record(STANZA, None, {"top": 99}, 1)})
+
+    quiet, noted = saved(), saved()
+    assert_noted(listed(ordered(), 1, 2, store=quiet))
+    assert_noted(listed(ordered(), 2, 1, store=noted), against("greatest"))
+    assert quiet.finds and quiet.writes == [] and noted.finds and noted.writes == []
+
+
+def test_the_note_stays_on_a_test_that_fails_after_the_page_against_the_rule(env):
+    params = ordered(pagination_type="response_body", response_attribute="next_url", retry_type="disabled")
+    result = go(Transport(page_reply([{"n": 6}, {"n": 5}], "/records?cursor=2"), Reply(b"x", status=500)), params)
+    assert result["ok"] is False and result["message"].startswith("page 2: ")
+    assert result["notes"] == [against("greatest")] and result["cut_short"] == []
+
+
+def test_two_keys_have_a_line_each_in_the_order_of_their_names(env):
+    params = ordered(state_update_expression="zed=n,alpha=m", state_merge_expression="zed=greatest,alpha=least")
+    result = go(Transport(answered(items=[{"n": 2, "m": 1}, {"n": 1, "m": 2}])), params)
+    assert_noted(result, against("least", "alpha"), against("greatest", "zed"))
+
+
+def found(*ids):
+    return Reply(json.dumps([{"id": value} for value in ids]).encode())
+
+
+def test_discovered_items_have_one_line_a_key_with_how_many_and_are_not_compared_with_each_other(env):
+    params = dict(DISCOVER, **ordered())
+    # Each item's own records rise; the second item's are all below the first's.
+    assert_noted(go(Transport(found(1, 2), numbered(5, 6), numbered(1, 2)), params))
+    result = go(Transport(found(1, 2), numbered(5, 6), numbered(2, 1)), params)
+    assert_noted(result, against("greatest", items=1))
+    result = go(Transport(found(1, 2, 3), numbered(6, 5), numbered(1, 2), numbered(8, 7)), params)
+    assert_noted(result, against("greatest", items=2))
+
+
+def test_what_each_discovered_item_showed_is_put_in_the_one_line(env):
+    params = dict(DISCOVER, **ordered())
+    result = go(Transport(found(1, 2), numbered(2, 1), numbered("b", 3)), params)
+    assert_noted(result, against("greatest", items=2) + mixed("greatest", after_order=True))
+
+
+def test_a_discovered_item_that_fails_is_still_counted(env):
+    params = dict(DISCOVER, retry_type="disabled", **ordered(pagination_type="response_body",
+                                                            response_attribute="next_url"))
+    result = go(Transport(found(1, 2), page_reply([{"n": 6}, {"n": 5}], "/records?cursor=2"),
+                          Reply(b"x", status=500), page_reply([{"n": 2}, {"n": 1}], None)), params)
+    assert result["ok"] is False and result["message"] == "1 of 2 discovered items failed"
+    assert result["notes"] == [against("greatest", items=2)] and result["cut_short"] == []
+
+
+def test_a_test_that_hides_values_has_the_same_note_with_no_value_and_no_item_id(env):
+    params = dict(DISCOVER, **ordered())
+
+    def run(hide):
+        replies = Transport(found("zzident"), numbered("zzsecond", "zzfirst"))
+        return go(replies, params, hide_values=hide)
+
+    shown, hidden = run(False), run(True)
+    assert_noted(hidden, against("greatest", items=1) + AS_TEXT)
+    assert shown["notes"] == hidden["notes"] and "zz" not in json.dumps(hidden["notes"])
+
+
+@pytest.mark.parametrize("key", ["token", "api_key", "password"])
+@pytest.mark.parametrize("hide_values", [False, True])
+def test_the_note_names_a_key_called_like_a_secret(env, key, hide_values):
+    params = ordered(state_update_expression=key + "=n", state_merge_expression=key + "=greatest")
+    assert_noted(listed(params, 2, 1, hide_values=hide_values), against("greatest", key))
+
+
+def test_a_test_that_fails_before_the_saved_state_is_set_up_is_still_an_answer(env):
+    # The order notes are read after every test, also one that never got as far as its saved state.
+    transport = Transport()
+    result = go(transport, ordered(retry_type="sometimes"))
+    assert result["ok"] is False and "retry_type" in result["message"]
+    assert result["notes"] == [] and transport.requests == []

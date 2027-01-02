@@ -12,6 +12,7 @@ import time
 
 import pytest
 
+import restcollector_statecore as sc
 import restcollector_testruncore as tc
 from test_restcollector_collector_form_scripts import (  # noqa: F401
     URL, answers, fill, form, one, shown)
@@ -270,6 +271,26 @@ def test_a_run_a_cap_cut_short_says_so_in_a_second_banner_and_does_not_repeat_th
     assert texts(page, ".rc-test-notes li") == ["20 of 57 records are shown."]
     page = drive(node, tmp_path, [TEST])
     assert texts(page, ".rc-test-cut") == []  # a clean run has no second banner
+
+
+def test_a_note_that_nothing_was_at_the_attribute_is_under_notes_with_no_cut_banner(node, tmp_path):
+    note = ("Paging stopped after page 1 of collect_url: the first response had nothing at response_attribute. "
+            "This may be the only page; if the API has more, check response_attribute.")
+    page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": answer([exchange(status=200)],
+                                                                                notes=[note])}})
+    assert texts(page, ".rc-test-notes li") == [note]
+    assert texts(page, ".rc-test-cut") == []
+    assert "Notes" in texts(page, ".rc-test-heading")
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_a_note_about_the_order_of_the_records_is_under_notes_with_no_cut_banner(node, tmp_path, ok):
+    note = sc.order_note("newest", "greatest", {"number"})
+    page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": answer(
+        [exchange(status=200)], notes=[note], ok=ok, message="Test finished." if ok else "page 2: failed")}})
+    assert texts(page, ".rc-test-notes li") == [note]
+    assert texts(page, ".rc-test-cut") == []
+    assert "Notes" in texts(page, ".rc-test-heading")
 
 
 def test_a_failed_test_says_what_failed_and_how_to_fix_it_and_still_shows_what_was_collected(node, tmp_path):
