@@ -84,10 +84,28 @@ class _ReadOnlyStore(object):
 
 
 class _ReadOnlyTracking(rc._Tracking):  # pylint: disable=protected-access
-    """Saved state for a test: read when each collect begins, never written."""
+    """Saved state for a test: read when each collect begins, never written. What each collect
+    read against the order a key's rule needs is kept for ``order_notes``."""
+
+    def __init__(self, *args):
+        rc._Tracking.__init__(self, *args)  # pylint: disable=protected-access
+        # key -> [collects whose values went against its rule, how they did]
+        self.unordered = {}
+        self.discovered = False
 
     def finish(self, unit, failed=False):
-        return None
+        self.discovered = unit.identity is not None
+        for key, how in unit.observer.out_of_order().items():
+            seen = self.unordered.setdefault(key, [0, set()])
+            seen[0] += 1
+            seen[1].update(how)
+
+    def order_notes(self):
+        """One line for each such key, in the order of their names; with discover it says in
+        how many items."""
+        return [statecore.order_note(key, self.settings.rules[key], how,
+                                     count if self.discovered else None)
+                for key, (count, how) in sorted(self.unordered.items())]
 
     def log_skipped(self):
         return None
@@ -170,6 +188,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     allowed = frozenset()
     url_settings = {} if hide_values else None
     applier = None
+    tracking = None
     ok = False
     message = ""
     span = (None, None)
@@ -203,7 +222,6 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                 applier = resultscore.Applier(wanted)
             now = int(time.time()) if now is None else int(now)
             span = testcore.test_range(earliest, latest, previous, now, settings.interval)
-            tracking = None
             if state_settings.enabled:
                 tracking = _ReadOnlyTracking(
                     stanza, name, state_settings,
@@ -338,6 +356,8 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
 
     notes.extend(limits.notes)
     notes.extend(limits.hints)
+    if tracking:
+        notes.extend(tracking.order_notes())
     cuts.extend(limits.notes)
     if clock() >= deadline and not ok and message != testcore.LIMIT_NOTE:
         notes.append(testcore.LIMIT_NOTE)

@@ -275,6 +275,7 @@ state_merge_expression = <string>
 * Every key must be one of state_update_expression. Default: latestTime=greatest.
 * For a value read from the records, greatest needs an API that lists the smallest
 * (oldest) value first and least one that lists the largest first, over all pages.
+* A test run says when values it read went against that order.
 * A run that fails part-way saves a greatest or least key only if the values it
 * indexed showed that order (one record, or equal values, show none) and no value
 * it read went against it; else the key keeps its old value. A latest_written key

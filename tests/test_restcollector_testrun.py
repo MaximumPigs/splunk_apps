@@ -1280,3 +1280,210 @@ def test_the_discover_note_stays_when_the_items_are_too_many_to_collect(env):
     result = go(Transport(answered(items=found)), BY_DISCOVER)
     assert result["ok"] is False and "items, more than" in result["message"]
     assert result["notes"] == [nothing_there("discover_url", "discover_response_attribute")]
+
+
+# ---------------------------------------------- records against a key's order (#522)
+
+def against(rule, key="top", items=None):
+    """The note for ``key``, kept by ``rule``, whose records did not come in the order the rule needs."""
+    found = "" if items is None else " (%d discovered item%s)" % (items, "" if items == 1 else "s")
+    return ("State key %s%s: the records are not in the order %s needs: the %s value first, over all pages. "
+            "In another order, a run that fails part-way or stops at a page limit can make the next run skip "
+            "records or collect some again. Ask the API for that order, for example with a sort parameter."
+            % (key, found, rule, {"greatest": "smallest", "least": "largest"}[rule]))
+
+
+AS_TEXT = (" Text is compared character by character, so the text 10 comes before the text 9. For numbers sent as text, "
+           "name a field that holds a number in state_update_expression instead.")
+
+
+def mixed(rule, key="top", items=None, after_order=False):
+    """The sentences for values that changed between number and text, alone or after those of the order."""
+    found = "" if items is None else " (%d discovered item%s)" % (items, "" if items == 1 else "s")
+    text = ("ts values change between number and text, which %s cannot compare, so the saved value can be the "
+            "wrong one. In state_update_expression, name a field that is always a number or always text." % rule)
+    return " I" + text if after_order else "State key %s%s: i%s" % (key, found, text)
+
+
+def ordered(rule="greatest", **extra):
+    return dict({"data_field": "items", "state_tracking": "true", "state_update_expression": "top=n",
+                 "state_merge_expression": "top=" + rule}, **extra)
+
+
+def numbered(*values):
+    return answered(items=[{"n": value} for value in values])
+
+
+def listed(params, *values, **kwargs):
+    return go(Transport(numbered(*values)), params, **kwargs)
+
+
+@pytest.mark.parametrize("rule, values", [("greatest", (3, 2, 1)), ("least", (1, 2, 3))])
+def test_records_against_the_order_their_key_needs_are_noted(env, rule, values):
+    result = listed(ordered(rule), *values)
+    assert_noted(result, against(rule))
+    assert result["message"] == "Test finished: 1 request, 3 records."
+
+
+# Each "no note" case with its twin, which differs only in the thing under test and has the note.
+@pytest.mark.parametrize("rule, quiet, twin", [
+    ("greatest", (1, 2, 3), (3, 2, 1)),
+    ("least", (3, 2, 1), (1, 2, 3)),
+    ("greatest", (5,), (5, 4)),
+    ("least", (5,), (5, 6)),
+    ("greatest", (5, 5, 5), (5, 5, 4)),
+    ("least", (5, 5, 5), (5, 5, 6)),
+    ("greatest", (1, 1.0, 2), (1, 2, 1.0)),
+    ("greatest", (2, None, True, [1], 3), (2, None, True, [1], 1)),
+], ids=["greatest-in-order", "least-in-order", "one-record-greatest", "one-record-least", "equal-greatest",
+        "equal-least", "int-and-float", "unusable-values"])
+def test_records_that_never_go_against_the_rule_have_no_note(env, rule, quiet, twin):
+    assert_noted(listed(ordered(rule), *quiet))
+    assert_noted(listed(ordered(rule), *twin), against(rule))
+
+
+def test_a_value_against_the_rule_on_page_2_alone_is_noted(env):
+    params = ordered(pagination_type="response_body", response_attribute="next_url")
+
+    def pages(second):
+        return Transport(page_reply([{"n": 5}, {"n": 6}], "/records?cursor=2"), page_reply([{"n": second}], None))
+
+    assert_noted(go(pages(7), params))
+    assert_noted(go(pages(4), params), against("greatest"))
+
+
+@pytest.mark.parametrize("values", [(5, "1"), ("1", 5)])
+def test_values_that_change_between_number_and_text_are_noted_as_that(env, values):
+    assert_noted(listed(ordered(), *values), mixed("greatest"))
+    assert_noted(listed(ordered("least"), *values), mixed("least"))
+
+
+def test_numbers_in_order_before_a_text_are_noted_as_mixed_alone(env):
+    assert_noted(listed(ordered(), 1, 2, "3"), mixed("greatest"))
+    # For least the numbers before it had already gone against the rule.
+    assert_noted(listed(ordered("least"), 1, 2, "3"), against("least") + mixed("least", after_order=True))
+
+
+def test_values_against_the_rule_and_of_both_kinds_are_noted_once_as_both(env):
+    assert_noted(listed(ordered(), 3, 2, "1"), against("greatest") + mixed("greatest", after_order=True))
+
+
+@pytest.mark.parametrize("rule, values", [("greatest", ("b", "a")), ("greatest", ("9", "10")), ("least", ("a", "b"))])
+def test_text_against_the_rule_is_noted_as_compared_character_by_character(env, rule, values):
+    assert_noted(listed(ordered(rule), *values), against(rule) + AS_TEXT)
+
+
+@pytest.mark.parametrize("cause, told, done", [
+    # The note asks for the other order: the same records, sorted that way.
+    ([{"n": 3}, {"n": 2}], {}, [{"n": 2}, {"n": 3}]),
+    # Ids sent as text, listed in order, which no sorting helps: a field that holds a number.
+    ([{"n": "9", "id": 9}, {"n": "10", "id": 10}], {"state_update_expression": "top=id"},
+     [{"n": "9", "id": 9}, {"n": "10", "id": 10}]),
+    # Values of both kinds: a field that is always a number.
+    ([{"n": 5, "id": 1}, {"n": "x", "id": 2}], {"state_update_expression": "top=id"},
+     [{"n": 5, "id": 1}, {"n": "x", "id": 2}]),
+], ids=["sorted", "text-ids", "one-kind"])
+def test_doing_what_the_note_says_makes_it_go(env, cause, told, done):
+    assert len(go(Transport(answered(items=cause)), ordered())["notes"]) == 1
+    assert_noted(go(Transport(answered(items=done)), ordered(**told)))
+
+
+@pytest.mark.parametrize("rule", ["greatest", "least"])
+def test_a_key_read_from_the_event_time_is_never_noted(env, rule):
+    params = ordered(rule, state_update_expression="seen=_time,top=n",
+                     state_merge_expression="seen=%s,top=%s" % (rule, rule))
+    values = (3, 2, 1) if rule == "greatest" else (1, 2, 3)
+    # Beside it, the same rule on a key read from the records is noted.
+    assert_noted(listed(params, *values), against(rule))
+
+
+def test_a_latest_written_key_is_never_noted(env):
+    assert_noted(listed(ordered("latest_written"), 3, 1, 2, "0"))
+    assert_noted(listed(ordered(), 3, 1, 2), against("greatest"))
+
+
+def test_with_state_tracking_off_there_is_no_note(env):
+    off = ordered(state_tracking="false")
+    del off["state_update_expression"], off["state_merge_expression"]
+    assert_noted(listed(off, 3, 2, 1))
+    assert_noted(listed(dict(off, state_tracking="true", state_update_expression="top=n",
+                             state_merge_expression="top=greatest"), 3, 2, 1), against("greatest"))
+
+
+def test_the_saved_value_is_not_compared_and_the_store_is_only_read(env):
+    def saved():
+        return Store({sc.record_key(STANZA): sc.encode_record(STANZA, None, {"top": 99}, 1)})
+
+    quiet, noted = saved(), saved()
+    assert_noted(listed(ordered(), 1, 2, store=quiet))
+    assert_noted(listed(ordered(), 2, 1, store=noted), against("greatest"))
+    assert quiet.finds and quiet.writes == [] and noted.finds and noted.writes == []
+
+
+def test_the_note_stays_on_a_test_that_fails_after_the_page_against_the_rule(env):
+    params = ordered(pagination_type="response_body", response_attribute="next_url", retry_type="disabled")
+    result = go(Transport(page_reply([{"n": 6}, {"n": 5}], "/records?cursor=2"), Reply(b"x", status=500)), params)
+    assert result["ok"] is False and result["message"].startswith("page 2: ")
+    assert result["notes"] == [against("greatest")] and result["cut_short"] == []
+
+
+def test_two_keys_have_a_line_each_in_the_order_of_their_names(env):
+    params = ordered(state_update_expression="zed=n,alpha=m", state_merge_expression="zed=greatest,alpha=least")
+    result = go(Transport(answered(items=[{"n": 2, "m": 1}, {"n": 1, "m": 2}])), params)
+    assert_noted(result, against("least", "alpha"), against("greatest", "zed"))
+
+
+def found(*ids):
+    return Reply(json.dumps([{"id": value} for value in ids]).encode())
+
+
+def test_discovered_items_have_one_line_a_key_with_how_many_and_are_not_compared_with_each_other(env):
+    params = dict(DISCOVER, **ordered())
+    # Each item's own records rise; the second item's are all below the first's.
+    assert_noted(go(Transport(found(1, 2), numbered(5, 6), numbered(1, 2)), params))
+    result = go(Transport(found(1, 2), numbered(5, 6), numbered(2, 1)), params)
+    assert_noted(result, against("greatest", items=1))
+    result = go(Transport(found(1, 2, 3), numbered(6, 5), numbered(1, 2), numbered(8, 7)), params)
+    assert_noted(result, against("greatest", items=2))
+
+
+def test_what_each_discovered_item_showed_is_put_in_the_one_line(env):
+    params = dict(DISCOVER, **ordered())
+    result = go(Transport(found(1, 2), numbered(2, 1), numbered("b", 3)), params)
+    assert_noted(result, against("greatest", items=2) + mixed("greatest", after_order=True))
+
+
+def test_a_discovered_item_that_fails_is_still_counted(env):
+    params = dict(DISCOVER, retry_type="disabled", **ordered(pagination_type="response_body",
+                                                            response_attribute="next_url"))
+    result = go(Transport(found(1, 2), page_reply([{"n": 6}, {"n": 5}], "/records?cursor=2"),
+                          Reply(b"x", status=500), page_reply([{"n": 2}, {"n": 1}], None)), params)
+    assert result["ok"] is False and result["message"] == "1 of 2 discovered items failed"
+    assert result["notes"] == [against("greatest", items=2)] and result["cut_short"] == []
+
+
+def test_a_test_that_hides_values_has_the_same_note_with_no_value_and_no_item_id(env):
+    params = dict(DISCOVER, **ordered())
+
+    def run(hide):
+        replies = Transport(found("zzident"), numbered("zzsecond", "zzfirst"))
+        return go(replies, params, hide_values=hide)
+
+    shown, hidden = run(False), run(True)
+    assert_noted(hidden, against("greatest", items=1) + AS_TEXT)
+    assert shown["notes"] == hidden["notes"] and "zz" not in json.dumps(hidden["notes"])
+
+
+@pytest.mark.parametrize("key", ["token", "api_key", "password"])
+@pytest.mark.parametrize("hide_values", [False, True])
+def test_the_note_names_a_key_called_like_a_secret(env, key, hide_values):
+    params = ordered(state_update_expression=key + "=n", state_merge_expression=key + "=greatest")
+    assert_noted(listed(params, 2, 1, hide_values=hide_values), against("greatest", key))
+
+
+def test_a_test_that_fails_before_the_saved_state_is_set_up_is_still_an_answer(env):
+    # The order notes are read after every test, also one that never got as far as its saved state.
+    transport = Transport()
+    result = go(transport, ordered(retry_type="sometimes"))
+    assert result["ok"] is False and "retry_type" in result["message"]
+    assert result["notes"] == [] and transport.requests == []

@@ -765,6 +765,15 @@ over all the pages, not only inside one: the smallest (oldest) first for `greate
 first for `least`. A run that succeeds saves the key whatever the order was; a run that fails
 part-way does not always (see "When it is written").
 
+Press **Test** to check: it says when values it read were not in that order (see "Test run"). If
+the API has no way to list them so, do not ask it for records by that key. Ask by the run's time
+range, `${earliest}` and `${latest}`, instead: the range does not move on after a run that fails.
+(It does after a run that stops paging early, at a limit or a repeated next-page value, as that run
+succeeds: see "Pagination".) Ids sent as text (`"9"`, `"10"`) are compared as text, so name a
+field that holds a number. `latest_written` is for a cursor or token that the API itself hands
+out, not a way round the order: with ids listed newest first it saves the last one the run read,
+the oldest of them.
+
 **Using it.** `${state.<key>}` is the saved value in the URL, parameter names and values, header
 values and the body of the collect request, the same for every page of that collect, and empty on
 the first run (`${state.cursor|default("0")}` supplies a first value). `${state}` without a key and
@@ -1174,6 +1183,27 @@ endpoint rules. It differs in what it limits and what it does not do:
   for another reason (`last_page_expression` is true, or the page holds no records and
   `stop_on_empty_results` is on), or with the other pagination types. A scheduled run logs nothing
   of this.
+* **Records against a key's order.** A `greatest` or `least` key read from the records needs an API
+  that lists the values in order over all pages (see "Saved state"). When values the test read went
+  against that order, `notes` says, for a key `newest` kept by `greatest`: "State key newest: the
+  records are not in the order greatest needs: the smallest value first, over all pages. In another
+  order, a run that fails part-way or stops at a page limit can make the next run skip records or
+  collect some again. Ask the API for that order, for example with a sort parameter." A `least` key
+  asks for the largest value first. When the values out of order were text, it adds "Text is
+  compared character by character, so the text 10 comes before the text 9. For numbers sent as
+  text, name a field that holds a number in state_update_expression instead." When the values change
+  between number and text, it says "State key newest: its values change between number and text,
+  which greatest cannot compare, so the saved value can be the wrong one. In
+  state_update_expression, name a field that is always a number or always text." (after the words
+  about order, when a test found both). There is one line for each key. With discover it gives the
+  number of items it happened in (`State key newest (2 discovered items): ...`), and each item's
+  records are judged on their own. The saved value is not compared with the records. There is no
+  note when no value read went against the order or changed its kind (one record, or equal values,
+  cannot), for a key read from `_time`, for a `latest_written` key, or with `state_tracking` off. It
+  does not fail a test, a test that failed keeps it, and it is not a cut, so it is not in
+  `cut_short`. A test reads at most 2 pages of each collect task, for at most 3 discovered items, so
+  no note does not prove that the API keeps the order. A scheduled run that succeeds logs nothing of
+  this; for one that fails part-way, see "Saved state".
 * **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
   a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
   that would end past the limit is not made, and a test that runs out says "The test stopped at its

@@ -594,3 +594,11 @@ def test_the_readme_quotes_the_note_of_a_first_response_with_nothing_at_the_attr
     limits = rc.Limits(2)
     limits.absent("collect_url", "response_attribute")
     assert '"%s"' % limits.hints[0] in " ".join(section("Test run").split())
+
+
+def test_the_readme_quotes_the_notes_of_records_against_a_keys_order():
+    said = " ".join(section("Test run").split())
+    order = statecore.order_note("newest", "greatest", {"number"})
+    text = statecore.order_note("newest", "greatest", {"text"})[len(order) + 1:]
+    for quoted in (order, text, statecore.order_note("newest", "greatest", {"mixed"})):
+        assert '"%s"' % quoted in said, quoted

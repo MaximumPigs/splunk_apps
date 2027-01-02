@@ -845,3 +845,70 @@ def test_state_reads_a_value_under_a_dotted_key():
     observer = observe([{"@odata.etag": "e1", "meta": {"x.y": 7}}],
                        state_update_expression="e=@odata.etag,n=meta.x.y,none=meta.z")
     assert observer.flushed == {"e": "e1", "n": 7}
+
+
+# ------------------------------------------------- what a test run says about the order
+
+def seen(values, **raw):
+    observer = sc.Observer(settings(**raw))
+    for value in values:
+        observer.observe({"n": value}, 1700000000)
+    return observer.out_of_order()
+
+
+@pytest.mark.parametrize("values,greatest,least", [
+    ([1, 2, 3], set(), {"number"}),
+    ([3, 2, 1], {"number"}, set()),
+    ([2], set(), set()),
+    ([2, 2, 2], set(), set()),
+    ([1, 1.0], set(), set()),
+    ([1, 3, 2], {"number"}, {"number"}),
+    (["a", "b"], set(), {"text"}),
+    (["b", "a"], {"text"}, set()),
+    ([1, 2, "3"], {"mixed"}, {"number", "mixed"}),
+    (["1", 2, 3], {"mixed"}, {"mixed", "number"}),
+    ([1, None, True, [1], 2], set(), {"number"}),
+])
+def test_out_of_order_says_how_the_values_of_an_ordered_key_went_against_its_rule(values, greatest, least):
+    for rule, why in (("greatest", greatest), ("least", least)):
+        expected = {"k": why} if why else {}
+        assert seen(values, state_update_expression="k=n", state_merge_expression="k=" + rule) == expected, rule
+
+
+def test_out_of_order_leaves_out_a_latest_written_key_and_one_read_from_the_event_time():
+    observer = sc.Observer(settings(state_update_expression="c=n,seen=_time,top=n",
+                                    state_merge_expression="seen=greatest,top=greatest"))
+    observer.observe({"n": 2}, 20)
+    observer.observe({"n": 1}, 10)
+    assert observer.out_of_order() == {"top": {"number"}}
+
+
+ORDER = ("the records are not in the order %s needs: the %s value first, over all pages. In another order, a run "
+         "that fails part-way or stops at a page limit can make the next run skip records or collect some again. "
+         "Ask the API for that order, for example with a sort parameter.")
+TEXT = ("Text is compared character by character, so the text 10 comes before the text 9. For numbers sent as text, "
+        "name a field that holds a number in state_update_expression instead.")
+MIXED = ("values change between number and text, which %s cannot compare, so the saved value can be the wrong one. "
+         "In state_update_expression, name a field that is always a number or always text.")
+
+
+@pytest.mark.parametrize("rule,first", [("greatest", "smallest"), ("least", "largest")])
+def test_the_order_note_says_each_reason(rule, first):
+    order, both = ORDER % (rule, first), MIXED % rule
+    assert sc.order_note("k", rule, {"number"}) == "State key k: " + order
+    assert sc.order_note("k", rule, {"text"}) == "State key k: %s %s" % (order, TEXT)
+    assert sc.order_note("k", rule, {"mixed"}) == "State key k: its " + both
+    assert sc.order_note("k", rule, {"number", "mixed"}) == "State key k: %s Its %s" % (order, both)
+    assert sc.order_note("k", rule, {"number", "text", "mixed"}) == "State key k: %s %s Its %s" % (order, TEXT, both)
+
+
+@pytest.mark.parametrize("items,found", [(1, " (1 discovered item)"), (2, " (2 discovered items)")])
+def test_the_order_note_counts_the_discovered_items(items, found):
+    assert sc.order_note("k", "greatest", {"mixed"}, items).startswith("State key k%s: its values" % found)
+
+
+def test_the_longest_order_note_is_whole_in_an_answer_and_never_recommends_latest_written():
+    # The answer cuts a sentence at 1,024 characters (testruncore._line).
+    longest = sc.order_note("k" * 64, "greatest", {"number", "text", "mixed"}, 3)
+    assert len(longest) < 1024
+    assert "latest_written" not in longest

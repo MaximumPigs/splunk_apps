@@ -12,6 +12,7 @@ import time
 
 import pytest
 
+import restcollector_statecore as sc
 import restcollector_testruncore as tc
 from test_restcollector_collector_form_scripts import (  # noqa: F401
     URL, answers, fill, form, one, shown)
@@ -277,6 +278,16 @@ def test_a_note_that_nothing_was_at_the_attribute_is_under_notes_with_no_cut_ban
             "This may be the only page; if the API has more, check response_attribute.")
     page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": answer([exchange(status=200)],
                                                                                 notes=[note])}})
+    assert texts(page, ".rc-test-notes li") == [note]
+    assert texts(page, ".rc-test-cut") == []
+    assert "Notes" in texts(page, ".rc-test-heading")
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_a_note_about_the_order_of_the_records_is_under_notes_with_no_cut_banner(node, tmp_path, ok):
+    note = sc.order_note("newest", "greatest", {"number"})
+    page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": answer(
+        [exchange(status=200)], notes=[note], ok=ok, message="Test finished." if ok else "page 2: failed")}})
     assert texts(page, ".rc-test-notes li") == [note]
     assert texts(page, ".rc-test-cut") == []
     assert "Notes" in texts(page, ".rc-test-heading")

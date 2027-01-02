@@ -1,6 +1,7 @@
 """Unit tests of saved state in a run of the input: first run, partial failure, discover, store failures."""
 import json
 import os
+import re
 
 import pytest
 
@@ -1042,3 +1043,29 @@ def test_in_a_failed_discover_run_an_item_that_finished_saves_every_key(env):
     ok, _, store = tracked(env, transport, params)
     assert not ok and store.state('"a"') == {"top": 6, "latestTime": NOW} and store.state('"b"') is None
     assert held_lines(env) == []
+
+
+def messages_logged(env):
+    """The log without each line's time, and without the run's duration."""
+    return [re.sub(r" in [0-9.]+ s\b", " in N s", line[line.index(" ") + 1:].split(" ", 1)[1])
+            for line in log_text(env).splitlines()]
+
+
+def test_a_run_over_records_against_the_order_logs_and_saves_what_it_did_before(env):
+    """A test run warns of the order (#522); a scheduled run says nothing new."""
+    params = dict(PAGED, state_update_expression="top=id,code=c", state_merge_expression="top=greatest,code=least")
+    store = Store()
+    ok, _, _ = tracked(env, Transport(page_reply([{"id": 6, "c": "a"}, {"id": 5, "c": 1}], None)), params,
+                       store=store)
+    assert ok and store.state() == {"top": 6, "code": 1}
+    failing = Transport(page_reply([{"id": 9, "c": 2}, {"id": 8, "c": 3}], "/records?c=1"), Reply(b"x", status=500))
+    ok, _, _ = tracked(env, failing, params, store=store)
+    assert not ok and store.state() == {"top": 6, "code": 1}
+    held = ("INFO collector my_collector: state key %s was not saved after the failure: the records read before it do "
+            "not show that the API lists the %s value first, which %s needs; the saved value is left as it was, so "
+            "records may be collected again")
+    assert messages_logged(env) == [
+        "INFO collector my_collector: GET 2 records, 1 page; state saved in N s",
+        "ERROR collector my_collector: failed on page 2: the server answered HTTP 500 to the collect_url request",
+        held % ("code", "largest", "least"),
+        held % ("top", "smallest", "greatest")]
