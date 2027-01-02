@@ -25,14 +25,18 @@ three.
 ```
 apps/<app>/            one directory per app, named for its app id
   bin/                 command scripts; <app>_core.py holds testable logic
-  default/             app.conf, commands.conf, searchbnf.conf
+  default/             app.conf and the app's other .conf files; its pages' views
   lib/                 vendored Python dependencies (splunklib)
   metadata/            default.meta
+  appserver/           page scripts and styles, in apps with pages
+  README/              .conf.spec files, in apps with settings of their own
+  static/              app icons
   app.manifest
   README.md
   LICENSE
 scripts/               packaging and dependency vendoring
 splunkbase/<app>/      listing copy for the app's Splunkbase page
+docs/                  longer guides, in no app's package
 tests/                 pytest suite covering every app's core logic
 tests/live/<app>/      live tests, run against a Splunk target by the development loop
 tests/ui/<app>/        browser tests of the apps' pages, run the same way
@@ -42,6 +46,11 @@ packages/              the latest .spl of each app, for a manual install
 
 [`splunkbase/`](splunkbase/) sits outside `apps/` on purpose: the packager walks
 `apps/<app>/` and nothing else, so listing copy cannot end up inside a `.spl`.
+
+[`docs/restcollector-mock-api-walkthrough.md`](docs/restcollector-mock-api-walkthrough.md)
+walks through restcollector against the mock API its live tests use: create the accounts,
+then one collector per feature. You need the mock's address and credentials, which
+are not in this repository.
 
 `apps/<app>/default/app.conf` is what marks a directory as an app: CI discovers
 apps by looking for it, so a new app is picked up with no workflow changes.
@@ -245,16 +254,24 @@ fails on the missing file rather than on the actual problem.
 
 `easyadmin`, `fillcontinuous` and `restcollector` each pass the full check set
 with **0 failures and 0 errors**, and AppInspect returns no manual checks for
-any of them. Only warnings remain, none actionable:
+any of them. What remains is the warnings below, as AppInspect 4.4.1 gave them,
+each expected for the reason beside it. A warning that is not in the table, or
+for an app its row does not name, is new: read it before releasing.
 
-| App | Warnings |
-| --- | --- |
-| `easyadmin` | the Splunk 8.0 Python 2/3 migration notice, the missing `check_for_updates` (deliberate, see below), and a notice that Splunk gathers telemetry on apps that use SplunkJS |
-| `fillcontinuous` | the Python 2/3 migration notice and the missing `check_for_updates` |
-| `restcollector` | the same two, plus three notices that ask for no action: its modular input, `inputs.conf` not syncing to Victoria indexers, and the bundled Splunk SDK for Python version |
+| Check | Apps | Why it is expected |
+| --- | --- | --- |
+| `check_for_python_script_existence` | `easyadmin`, `fillcontinuous`, `restcollector` | A Splunk 8.0 notice about moving from Python 2 to 3, given to any app with Python files. CI tests the apps on Python 3.9 and 3.13. |
+| `check_for_updates_disabled` | `easyadmin`, `fillcontinuous`, `restcollector` | `check_for_updates` is left out on purpose, because the apps are for Splunkbase: see [below](#check_for_updates-depends-on-how-the-app-is-distributed). |
+| `check_python_sdk_version` | `fillcontinuous`, `restcollector` | Reports the version of the bundled Splunk SDK for Python. Expected while it says "No action required at this time": an outdated SDK is reported under the same name and does need an upgrade. |
+| `check_for_splunk_js` | `easyadmin`, `restcollector` | The page scripts use SplunkJS. The message says Splunk is gathering telemetry on apps submitted to AppInspect that use it, and to ignore the warning. That telemetry is about submissions to AppInspect; the apps themselves have none. |
+| `check_hostnames_and_ips` | `easyadmin` | Takes the Splunk version `10.6.1.1` in the app's README for a private IP address. Any other address it reports has to be looked at. |
+| `check_for_modular_inputs` | `restcollector` | Reports that the app has a modular input, and asks for no action. |
+| `check_collections_conf` | `restcollector` | Reports that the app has a KV store collection (`collections.conf`), and asks for no action. |
+| `check_for_indexer_synced_configs` | `restcollector` | Splunk Cloud's Victoria does not sync `inputs.conf` to indexers. The input runs on a search head or a heavy forwarder (see [Deployment](apps/restcollector/README.md#deployment)), so indexers do not need the file. |
+| `check_custom_conf_replication` | `restcollector` | The app has a conf file of its own (`restcollector_settings.conf`) and no `[shclustering]` stanza in `server.conf` to have a search head cluster replicate it. Left out because the app is not supported in a search head cluster: every member would run the input and index each record once per member (see [Deployment](apps/restcollector/README.md#deployment)). Supporting clusters would mean dealing with this warning. |
 
-Re-check them with the commands below when an app changes; a version number
-here would go stale with the next release.
+Re-check them with the commands below when an app changes. No app version is
+given here, as it would go stale with the next release.
 
 ### Manual checks and waivers
 

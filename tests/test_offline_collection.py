@@ -1,10 +1,10 @@
 """Plain ``pytest`` must collect without the development instance's ``splk``.
 
-The release workflow runs ``pytest -q`` with no ``--ignore``, and the README tells
-developers to run ``pytest``. ``tests/live`` and ``tests/ui`` import ``splk``, which
-lives in the development instance and not in this repository, so their conftests
-have to keep those directories out of collection unless ``SPLK_LIVE`` or
-``SPLK_UI`` is set.
+The README tells developers to run ``pytest``, with no ``--ignore``. ``tests/live``
+and ``tests/ui`` import ``splk``, which lives in the development instance and not
+in this repository, so their conftests have to keep those directories out of
+collection unless ``SPLK_LIVE=1`` or ``SPLK_UI=1`` is set. The CI and release
+workflows also leave both directories out by name, with ``--ignore``.
 """
 
 import os
